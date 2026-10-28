@@ -1,0 +1,41 @@
+# alaseo 설정 예시. `alaseo init`이 이 파일을 ~/.config/alaseo/config.yaml로 복사한다.
+# 개인 설정은 여기에만 둔다. 코드에는 넣지 않는다.
+
+# 자료가 쌓이는 곳(vault). 코드 폴더와 떨어져 있어야 한다.
+vault: ~/alaseo-vault
+
+# SQLite 파일 위치. 비워 두면 <vault>/.alaseo/alaseo.db (vault 하나만 백업하면 되게)
+db:
+
+# 목적지(폴더). LLM은 description을 읽고 고른다. 설명을 구체적으로 쓸수록 잘 고른다.
+# send_to: 이 목적지로 갈 때 실행할 목적지 플러그인들 (기본 [vault])
+destinations:
+  - name: 학원
+    description: 학원 수업 관련 자료 — 수업 준비, 강의 자료·예제 코드, 문제·과제, 학생·반 관련 메모. 가르치기 위한 내용이면 여기.
+  - name: 아이디어
+    description: 떠오른 생각, "이런 거 어떨까?", 사업·프로젝트·글 구상
+  - name: 일정
+    description: 날짜나 시간이 있는 약속, 마감, 할 일
+  - name: 회사
+    description: 회사 업무 — 회사 프로젝트, 회의, 업무용 기술 메모·자료. 내 업무를 위한 내용이면 여기.
+  - name: 일상
+    description: 개인 생활 기록, 일기, 감정, 생활 메모
+  - name: 정보
+    description: 나중에 참고할 지식, 링크, 기사, 팁
+
+# 칸마다 쓸 플러그인. 목록이면 앞에서부터 설치된 것을 쓴다(예비 순서).
+plugins:
+  # 내 플러그인 파일(*.py)을 두는 폴더. 여기 있는 코드는 내 자료와 키에 모두 접근할 수 있다.
+  local_dir: ~/.config/alaseo/plugins
+  extractor: [text]
+  classifier: [noop]   # 1단계: 판단하지 않고 inbox에 남긴다. 2단계에서 llm으로 바꾼다.
+
+# 판단에 쓸 모델 (1단계에서는 아직 쓰지 않음)
+llm:
+  provider: anthropic
+  model: claude-haiku-5-5
+  key_name: anthropic      # ~/.config/secrets/anthropic 을 실행 중에 읽는다
+  base_url:                # OpenAI 호환 공급자(Ollama 등)를 쓸 때만
+
+routing:
+  min_confidence: 0.7      # 이보다 확신이 낮으면 보내지 않고 inbox에 남겨 묻는다

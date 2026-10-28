@@ -1,0 +1,22 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# 개인 자료와 설정은 코드 저장소에 넣지 않는다
+config.yaml
+*.db
+alaseo-vault/
+
+# 기타
+.env
+.DS_Store
+
+# Claude Code 프로젝트 지침 (개인 정보 포함, 로컬 전용)
+CLAUDE.md
+.claude/

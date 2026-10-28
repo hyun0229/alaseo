@@ -1,0 +1,51 @@
+[project]
+name = "alaseo"
+version = "0.0.1"
+description = "알아서: 아무거나 던지면 알아서 정리해 알맞은 곳으로 보내고, 어디서든 꺼내 쓰는 개인 두 번째 뇌"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.14.1",
+    "pyyaml>=6.0.3",
+    "typer>=0.27.3",
+]
+
+[project.scripts]
+alaseo = "alaseo.cli:app"
+
+# 내장 플러그인도 남이 만든 플러그인과 똑같이 entry point로 등록한다.
+# 그래서 core는 plugins 폴더를 직접 import하지 않고, 이름으로만 찾는다.
+[project.entry-points."alaseo.extractors"]
+text = "alaseo.plugins.text_extractor:TextExtractor"
+
+[project.entry-points."alaseo.classifiers"]
+noop = "alaseo.plugins.noop_classifier:NoopClassifier"
+
+[project.entry-points."alaseo.destinations"]
+vault = "alaseo.plugins.vault_destination:VaultDestination"
+
+# 아직 내장 구현이 없는 칸: alaseo.inputs, alaseo.providers (2단계 이후)
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.17.2",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+# 코드 줄 길이는 ruff format이 맞춘다. 한글 docstring·메시지는 조금 넘어도 둔다.
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
