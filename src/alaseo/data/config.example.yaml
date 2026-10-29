@@ -11,31 +11,69 @@ db:
 # send_to: 이 목적지로 갈 때 실행할 목적지 플러그인들 (기본 [vault])
 destinations:
   - name: 학원
-    description: 학원 수업 관련 자료 — 수업 준비, 강의 자료·예제 코드, 문제·과제, 학생·반 관련 메모. 가르치기 위한 내용이면 여기.
-  - name: 아이디어
-    description: 떠오른 생각, "이런 거 어떨까?", 사업·프로젝트·글 구상
-  - name: 일정
-    description: 날짜나 시간이 있는 약속, 마감, 할 일
+    description: 학원·과외 등 가르치는 일 — 수업 준비, 강의 자료·예제 코드, 문제·과제, 학생·반 메모. 가르치기 위한 내용이면 여기.
   - name: 회사
-    description: 회사 업무 — 회사 프로젝트, 회의, 업무용 기술 메모·자료. 내 업무를 위한 내용이면 여기.
+    description: 본업 회사 업무 — 회사 프로젝트, 회의, 업무용 기술 메모·자료. 내 업무를 위한 내용이면 여기.
+  - name: 취업
+    description: 취업·이직 준비 — 면접 질문·복기·팁, 자기소개서, 지원할 회사 정보, 그리고 자소서·면접 소재가 될 내 과거 프로젝트와 경험(팀 프로젝트·대회 포함).
+  - name: 기술
+    description: 새로 알게 된 기술·도구·모델·라이브러리 이름, 써 보거나 찾아볼 키워드. 이름만 적힌 짧은 메모도 여기.
+  - name: 일정·할 일
+    description: 날짜·시간이 있는 약속·마감, 그리고 해야 할 일 목록. 다른 주제여도 날짜나 할 일이 핵심이면 여기.
+  - name: 아이디어
+    description: 아직 구상 단계의 생각 — "이런 거 어떨까?", 사업·프로젝트·글 구상. 주제가 수업이나 업무여도 아직 구상이면 여기.
   - name: 일상
-    description: 개인 생활 기록, 일기, 감정, 생활 메모
+    description: 개인 생활 기록 — 일기, 여행, 쇼핑, 건강, 감정.
   - name: 정보
-    description: 나중에 참고할 지식, 링크, 기사, 팁
+    description: 기술이 아닌 참고 지식, 링크, 기사, 생활 팁.
+
+# 용어집: 줄임말·고유명사 → 뜻. 분류기가 태그를 풀어 쓸 때 이것을 먼저 본다.
+# 여기 없는 낯선 이름은 뜻을 지어내지 않고 그대로 태그로 남긴다. 내가 자주 쓰는 말을 적어 두면 검색이 좋아진다.
+glossary:
+  롤드컵: 리그 오브 레전드 월드 챔피언십
+  PR: 풀 리퀘스트 (코드 변경 검토 요청)
+
+# 지난 자료 한꺼번에 가져오기 (`alaseo import kakaotalk 파일`)
+import:
+  # 이 정규식에 맞는 메시지는 API를 부르지 않고 버린다 (앞뒤 공백을 뺀 글에 search)
+  drop_patterns: []
+  #  - "^테스트$"
+  # true면 분류기가 '제외'(저장할 가치 없음)도 고를 수 있다. 제외된 것은 DB에만 남는다(`alaseo excluded`).
+  allow_exclude: false
+  # 무엇을 제외할지 분류기에게 주는 설명
+  exclude_rules: 의미 없는 문자열, 감정 토로, 남의 개인 정보 목록은 제외.
+  # 제외 이유로 고를 수 있는 값
+  exclude_reasons: [지난학교자료, 무의미, 감정토로, 타인개인정보, 기타]
+  concurrency: 4               # 동시에 보내는 판단 요청 수
+  expected_output_tokens: 200  # 비용 미리보기에서 자료 하나당 예상 출력 토큰
 
 # 칸마다 쓸 플러그인. 목록이면 앞에서부터 설치된 것을 쓴다(예비 순서).
 plugins:
   # 내 플러그인 파일(*.py)을 두는 폴더. 여기 있는 코드는 내 자료와 키에 모두 접근할 수 있다.
   local_dir: ~/.config/alaseo/plugins
   extractor: [text]
-  classifier: [noop]   # 1단계: 판단하지 않고 inbox에 남긴다. 2단계에서 llm으로 바꾼다.
+  # llm: 모델이 목적지를 고른다. 공급자 SDK나 키가 없으면 경고를 내고 noop(판단 안 함, inbox에 남김)을 쓴다.
+  classifier: [llm, noop]
+  # 거르개: LLM에 보내거나 vault에 쓰기 전에 모든 자료를 검사한다. 예비 순서가 아니라 모두 실행한다.
+  # secrets: API 키·비밀번호·계좌번호 등이 보이면 막는다(blocked). 글은 저장하지 않는다(`alaseo blocked`).
+  filter: [secrets]
 
-# 판단에 쓸 모델 (1단계에서는 아직 쓰지 않음)
+# 판단에 쓸 모델. provider로 공급자 플러그인을 고른다: anthropic, openai-compat
 llm:
   provider: anthropic
   model: claude-haiku-5-5
-  key_name: anthropic      # ~/.config/secrets/anthropic 을 실행 중에 읽는다
+  key_name: anthropic      # ~/.config/secrets/anthropic 을 실행 중에 읽는다. 키가 필요 없으면 비운다
   base_url:                # OpenAI 호환 공급자(Ollama 등)를 쓸 때만
+  effort: low              # 생각 깊이 (Anthropic). 분류는 low로 충분하다
+  max_input_chars: 4000    # 판단할 때 자료의 앞부분 몇 글자만 보낸다
+  # 비용 추정용 가격 (USD, 토큰 100만 개당). 처리 기록과 eval에 추정 비용이 남는다.
+  # 가격은 바뀔 수 있다. 공급자 가격표를 보고 맞춘다. 모르면 지운다.
+  price_per_mtok: {input: 0.10, output: 0.50}
+
+# 다른 공급자 예 (위 llm: 대신)
+# Ollama (내 컴퓨터, 무료):  uv sync --extra openai
+#   llm: {provider: openai-compat, model: qwen3:8b, base_url: "http://localhost:11434/v1", key_name: ""}
+# OpenAI:  llm: {provider: openai-compat, model: gpt-5-mini, key_name: openai}
 
 routing:
   min_confidence: 0.7      # 이보다 확신이 낮으면 보내지 않고 inbox에 남겨 묻는다

@@ -106,6 +106,9 @@ def render_note(item: Item) -> str:
         "destination": item.destination,
         "tags": item.tags,
         "summary": item.summary,
+        "suggestion": item.suggestion,  # 분류기가 고른 목적지 (확인 필요일 때 참고)
+        "confidence": item.confidence,
+        "runner_up": item.runner_up,
         "original": item.original_path,
     }
     front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()

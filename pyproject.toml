@@ -17,23 +17,46 @@ alaseo = "alaseo.cli:app"
 
 # 내장 플러그인도 남이 만든 플러그인과 똑같이 entry point로 등록한다.
 # 그래서 core는 plugins 폴더를 직접 import하지 않고, 이름으로만 찾는다.
+[project.entry-points."alaseo.inputs"]
+kakaotalk = "alaseo.plugins.kakaotalk_input:KakaoTalkInput"
+
 [project.entry-points."alaseo.extractors"]
 text = "alaseo.plugins.text_extractor:TextExtractor"
 
+# 거르개: LLM에 보내거나 vault에 쓰기 전에 모든 자료를 검사한다 (설정 plugins.filter)
+[project.entry-points."alaseo.filters"]
+secrets = "alaseo.plugins.secret_filter:SecretFilter"
+
 [project.entry-points."alaseo.classifiers"]
+llm = "alaseo.plugins.llm_classifier:LLMClassifier"
 noop = "alaseo.plugins.noop_classifier:NoopClassifier"
+
+# 모델 공급자. SDK는 선택 설치(extra)라서, 없으면 llm 분류기가 경고를 내고 다음 분류기(noop)를 쓴다.
+[project.entry-points."alaseo.providers"]
+anthropic = "alaseo.plugins.anthropic_provider:AnthropicProvider"
+openai-compat = "alaseo.plugins.openai_provider:OpenAICompatProvider"
 
 [project.entry-points."alaseo.destinations"]
 vault = "alaseo.plugins.vault_destination:VaultDestination"
 
-# 아직 내장 구현이 없는 칸: alaseo.inputs, alaseo.providers (2단계 이후)
+# 모델 공급자 SDK는 고른 것만 설치한다: uv sync --extra anthropic
+[project.optional-dependencies]
+anthropic = [
+    "anthropic>=2.3.0",
+]
+openai = [
+    "openai>=3.40.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+# 테스트가 두 공급자를 가짜 HTTP로 확인하려고 SDK도 개발용으로 설치한다
 dev = [
+    "anthropic>=2.3.0",
+    "openai>=3.40.0",
     "pytest>=9.1.1",
     "ruff>=0.17.2",
 ]

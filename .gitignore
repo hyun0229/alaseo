@@ -20,3 +20,6 @@ alaseo-vault/
 # Claude Code 프로젝트 지침 (개인 정보 포함, 로컬 전용)
 CLAUDE.md
 .claude/
+
+# eval 결과 (실행할 때마다 생김)
+evals/results/

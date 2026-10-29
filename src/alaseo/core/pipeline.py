@@ -1,25 +1,135 @@
 """처리 흐름: 던지기 → inbox → 글 뽑기 → 판단 → 목적지.
 
-    throw()  : 자료를 Item으로 만들고, 추출기로 글을 뽑고, inbox에 저장한 뒤 분류기에 묻는다.
-    route()  : Item을 목적지로 보낸다. 분류기가 확신할 때 자동으로, 또는 사용자가 직접(`alaseo route`).
+    throw()    : 자료를 Item으로 만들고, 추출기로 글을 뽑고, inbox에 저장한 뒤 분류기에 묻는다.
+    classify() : inbox에 있는 자료를 (다시) 분류기에 묻는다.
+    route()    : Item을 목적지로 보낸다. 분류기가 확신할 때 자동으로, 또는 사용자가 직접(`alaseo route`).
+    import_*() : 내보내기 파일의 메시지를 한꺼번에 가져온다 (계획은 core.importer가 세운다).
+
+모든 자료는 LLM에 보내거나 vault에 쓰기 전에 거르개(filter)를 지난다. 비밀값이 보이면 막는다(blocked):
+글은 어디에도 쓰지 않고 DB에 가린 미리보기와 규칙 이름만 남긴다.
+
+한 단계마다 처리 기록(events)을 남긴다. 나중에 "왜 여기로 갔지?", "얼마 들었지?"를 볼 수 있게.
 
 플러그인은 registry에서 이름으로 꺼낸다. 이 파일은 alaseo.plugins를 import하지 않는다.
 """
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from alaseo.core import vault
-from alaseo.core.config import AppConfig
+from alaseo.core.config import EXCLUDE, AppConfig
 from alaseo.core.db import Database
 from alaseo.core.errors import AlaseoError
-from alaseo.core.models import Decision, Item, Status, new_item_id
+from alaseo.core.importer import (
+    SCHEMA_OVERHEAD_TOKENS,
+    Candidate,
+    ImportPlan,
+    estimate_tokens,
+)
+from alaseo.core.models import (
+    Decision,
+    Event,
+    EventType,
+    FilterHit,
+    ImportRecord,
+    Item,
+    Status,
+    new_item_id,
+)
 from alaseo.core.registry import Registry
-from alaseo.spec import Classifier, Destination, Extractor, PluginContext
+from alaseo.spec import Classifier, Destination, ExcludeOption, Extractor, FileInput, PluginContext
+
+PREVIEW_CHARS = 40  # 막힌 자료의 가린 미리보기 길이
+
+
+def mask(text: str, hits: list[FilterHit], width: int = PREVIEW_CHARS) -> str:
+    """걸린 곳을 ●●●●로 가린 짧은 미리보기. 걸린 글자는 한 글자도 남기지 않는다."""
+    spans = sorted((h.start, h.end) for h in hits)
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out, pos = [], 0
+    for start, end in merged:
+        out.append(text[pos:start])
+        out.append("●●●●")
+        pos = end
+    out.append(text[pos:])
+    preview = " ".join("".join(out).split())
+    return preview if len(preview) <= width else preview[: width - 1] + "…"
 
 
 def _now() -> datetime:
     return datetime.now().astimezone().replace(microsecond=0)
+
+
+def make_context(config: AppConfig, registry: Registry) -> PluginContext:
+    return PluginContext(config=config, load_plugin=registry.create)
+
+
+def pick_classifier(
+    config: AppConfig, registry: Registry, ctx: PluginContext, warnings: list[str]
+) -> Classifier:
+    """설정 순서대로 보면서 "설치돼 있고 지금 쓸 수 있는" 첫 분류기를 고른다.
+
+    예: classifier: [llm, noop] 인데 anthropic SDK가 없거나 키가 없으면 llm을 건너뛰고 noop을 쓴다.
+    건너뛴 이유는 warnings에 적어 사용자에게 보여 준다(조용히 바뀌면 왜 분류가 안 되는지 모르니까).
+    """
+    chosen = config.plugins.classifier
+    skipped: list[str] = []
+    for name in chosen:
+        if name not in registry.plugins["classifiers"]:
+            skipped.append(f"'{name}' 설치 안 됨")
+            continue
+        plugin = registry.create("classifiers", name)
+        check = getattr(plugin, "unavailable_reason", None)
+        reason = check(ctx) if callable(check) else None
+        if reason:
+            skipped.append(f"'{name}' 못 씀: {reason}")
+            continue
+        if skipped:
+            warnings.append(f"분류기 '{name}'을(를) 대신 씁니다. ({'; '.join(skipped)})")
+        return plugin
+    if not any(n in registry.plugins["classifiers"] for n in chosen):
+        registry.create_first("classifiers", chosen)  # 설치 안내 오류를 낸다
+    raise AlaseoError("쓸 수 있는 분류기가 없습니다: " + "; ".join(skipped))
+
+
+def decision_record(decision: Decision, config: AppConfig) -> dict[str, Any]:
+    """처리 기록(events)에 남길 판단 내용. 비용은 설정의 가격으로 추정한다."""
+    data: dict[str, Any] = {
+        "destination": decision.destination,
+        "exclude_reason": decision.exclude_reason,
+        "confidence": decision.confidence,
+        "runner_up": decision.runner_up,
+        "summary": decision.summary,
+        "tags": decision.tags,
+        "reason": decision.reason,
+    }
+    if decision.model:
+        data["model"] = decision.model
+    if decision.usage:
+        usage = decision.usage
+        data["input_tokens"] = usage.input_tokens
+        data["output_tokens"] = usage.output_tokens
+        if usage.cache_read_input_tokens or usage.cache_creation_input_tokens:
+            data["cache_read_tokens"] = usage.cache_read_input_tokens
+            data["cache_write_tokens"] = usage.cache_creation_input_tokens
+        cost = config.llm.estimate_cost(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+        )
+        if cost is not None:
+            data["cost_usd"] = round(cost, 8)
+    data.update(decision.meta)
+    return data
 
 
 class Alaseo:
@@ -28,7 +138,12 @@ class Alaseo:
     def __init__(self, config: AppConfig, registry: Registry | None = None):
         self.config = config
         self.registry = registry or Registry.discover(config.local_plugin_dir)
-        self.ctx = PluginContext(config=config)
+        self.ctx = make_context(config, self.registry)
+        # 사용자에게 보여 줄 경고 (분류기 대체, 판단 실패 ...). CLI가 출력한다.
+        self.warnings: list[str] = []
+        self._classifier: Classifier | None = None
+        self._filters: list | None = None
+        self._defer_commit = False  # 가져오기 중에는 commit을 모아서 끝에 한 번만
         if not config.vault_path.exists():
             raise AlaseoError(
                 f"vault가 없습니다: {config.vault_path}\n먼저 `alaseo init`을 실행하세요."
@@ -37,6 +152,42 @@ class Alaseo:
 
     def close(self) -> None:
         self.db.close()
+
+    def _record(self, item_id: str, type: EventType, data: dict[str, Any] | None = None) -> None:
+        self.db.add_event(Event(item_id=item_id, ts=_now(), type=type, data=data or {}))
+
+    def _commit(self, message: str) -> None:
+        if not self._defer_commit:
+            vault.commit(self.config.vault_path, message)
+
+    # ---- 거르개 (비밀값 검사) ----
+    def screen(self, text: str) -> list[FilterHit]:
+        """설정의 거르개를 모두 돌려 걸린 곳을 돌려준다. 거르개가 설치돼 있지 않으면 오류(조용히 넘기지 않음)."""
+        if self._filters is None:
+            self._filters = [self.registry.create("filters", n) for n in self.config.plugins.filter]
+        hits: list[FilterHit] = []
+        for plugin in self._filters:
+            hits += plugin.check(text, self.ctx)
+        return hits
+
+    def _block(self, item: Item, text: str, hits: list[FilterHit]) -> Item:
+        """막는다: 글은 지우고 가린 미리보기·규칙만 DB에 남긴다. vault·git·LLM에는 아무것도 안 간다."""
+        rules = sorted({h.rule for h in hits})
+        preview = mask(text, hits)
+        blocked = item.model_copy(
+            update={
+                "raw_text": "",
+                "text": "",
+                "hint": None,
+                "status": Status.BLOCKED,
+                "summary": preview,
+                "blocked_rules": rules,
+                "updated_at": _now(),
+            }
+        )
+        self.db.save(blocked)
+        self._record(item.id, EventType.BLOCKED, {"rules": rules, "preview": preview})
+        return blocked
 
     # ---- 던지기 ----
     def throw(
@@ -55,9 +206,17 @@ class Alaseo:
         )
 
         item.text = self._extractor_for(kind).extract(item, self.ctx)
+        # vault에 쓰거나 LLM에 보내기 전에 검사한다. 던진 글, 뽑은 글, 힌트를 모두 본다.
+        checked = "\n".join(t for t in (item.raw_text, item.text, item.hint or "") if t)
+        hits = self.screen(checked)
+        if hits:
+            self._record(item.id, EventType.THROWN, {"source": source, "kind": kind})
+            return self._block(item, checked, hits)
+
         item.note_path = vault.write_inbox_note(self.config, item)
         self.db.save(item)
-        vault.commit(self.config.vault_path, f"alaseo: {item.id} inbox에 들어옴")
+        self._record(item.id, EventType.THROWN, {"source": source, "kind": kind, "hint": item.hint})
+        self._commit(f"alaseo: {item.id} inbox에 들어옴")
 
         return self._classify(item)
 
@@ -76,32 +235,156 @@ class Alaseo:
         )
 
     # ---- 판단 ----
-    def _classify(self, item: Item) -> Item:
-        classifier: Classifier = self.registry.create_first(
-            "classifiers", self.config.plugins.classifier
-        )
-        decision = classifier.classify(item, self.config.destinations, self.ctx)
-        if decision is None:
-            return item  # 판단 보류: inbox에 남는다
-        if not self._is_confident(decision):
-            # 확신이 낮거나 설정에 없는 목적지를 말함 → 보내지 않고 사용자에게 묻는다
-            item.status = Status.NEEDS_REVIEW
-            item.tags, item.summary = decision.tags, decision.summary
-            item.updated_at = _now()
-            vault.write_inbox_note(self.config, item)  # frontmatter의 status도 맞춘다
-            self.db.save(item)
-            vault.commit(self.config.vault_path, f"alaseo: {item.id} 확인 필요")
-            return item
-        return self.route(item.id, decision.destination, decision=decision)
+    @property
+    def classifier(self) -> Classifier:
+        """한 번 고른 분류기를 계속 쓴다(경고도 한 번만)."""
+        if self._classifier is None:
+            self._classifier = pick_classifier(self.config, self.registry, self.ctx, self.warnings)
+        return self._classifier
 
-    def _is_confident(self, decision: Decision) -> bool:
-        known = self.config.destination(decision.destination) is not None
-        return known and decision.confidence >= self.config.routing.min_confidence
+    def classify(self, item_id: str) -> Item:
+        """inbox(또는 확인 필요)에 있는 자료를 다시 판단한다."""
+        item = self.db.get(item_id)
+        if item.status == Status.ROUTED:
+            raise AlaseoError(f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다.")
+        if item.status in (Status.BLOCKED, Status.EXCLUDED):
+            raise AlaseoError(f"{item.id}는 {item.status.value} 상태라 다시 판단하지 않습니다.")
+        return self._classify(item)
+
+    def classify_inbox(self) -> list[Item]:
+        return [self._classify(item) for item in self.inbox()]
+
+    def _classify(self, item: Item, exclude: ExcludeOption | None = None) -> Item:
+        return self._apply(item, self._decide(item, exclude), exclude)
+
+    def _decide(
+        self, item: Item, exclude: ExcludeOption | None = None
+    ) -> Decision | AlaseoError | None:
+        """분류기에 묻기만 한다(DB·vault를 건드리지 않음). 그래서 여러 개를 동시에 물을 수 있다."""
+        classifier = self.classifier
+        try:
+            if exclude is not None and getattr(classifier, "supports_exclude", False):
+                return classifier.classify(
+                    item, self.config.destinations, self.ctx, exclude=exclude
+                )
+            return classifier.classify(item, self.config.destinations, self.ctx)
+        except AlaseoError as exc:
+            return exc
+
+    def _apply(
+        self, item: Item, outcome: Decision | AlaseoError | None, exclude: ExcludeOption | None
+    ) -> Item:
+        """판단 결과를 반영한다: 자동으로 보냄 / 제외 / 확인 필요 / 판단 보류 / 오류."""
+        classifier = self.classifier
+        if isinstance(outcome, AlaseoError):
+            # 네트워크·키·API 오류 등. 자료는 inbox에 남기고 기록만 한다.
+            self._record(
+                item.id, EventType.ERROR, {"classifier": classifier.name, "error": str(outcome)}
+            )
+            self.warnings.append(f"{item.id} 판단 실패 (inbox에 남김): {outcome}")
+            return self._keep_in_inbox(item)
+
+        if outcome is None:
+            self._record(item.id, EventType.CLASSIFIED, {"classifier": classifier.name})
+            return self._keep_in_inbox(item)  # 판단 보류: inbox에 남는다
+
+        decision = outcome
+        record = {"classifier": classifier.name} | decision_record(decision, self.config)
+        self._record(item.id, EventType.CLASSIFIED, record)
+
+        problem = self._why_not_route(decision, exclude)
+        if problem is None and decision.destination == EXCLUDE:
+            return self._exclude(item, decision)
+        if problem is None:
+            return self.route(item.id, decision.destination, decision=decision)
+
+        # 확신이 낮거나 설정에 없는 목적지를 말함 → 보내지 않고 사용자에게 묻는다.
+        # 모델의 제안(suggestion, runner_up)은 남겨 두어 확인할 때 참고한다.
+        item = item.model_copy(update=self._decision_fields(decision, exclude))
+        item.status = Status.NEEDS_REVIEW
+        item.updated_at = _now()
+        item.note_path = vault.write_inbox_note(self.config, item)  # frontmatter의 status도 맞춘다
+        self.db.save(item)
+        self._record(
+            item.id,
+            EventType.NEEDS_REVIEW,
+            {"why": problem, "min_confidence": self.config.routing.min_confidence},
+        )
+        self._commit(f"alaseo: {item.id} 확인 필요")
+        return item
+
+    def _keep_in_inbox(self, item: Item) -> Item:
+        """inbox에 남긴다. 가져오기처럼 아직 노트가 없으면 이때 inbox 노트를 쓴다."""
+        if item.note_path is None:
+            item.note_path = vault.write_inbox_note(self.config, item)
+            self.db.save(item)
+            self._commit(f"alaseo: {item.id} inbox에 들어옴")
+        return item
+
+    def _exclude(self, item: Item, decision: Decision) -> Item:
+        """제외: DB에만 남긴다. vault 노트는 쓰지 않고, 있었다면 지운다."""
+        excluded = item.model_copy(
+            update=self._decision_fields(decision, None)
+            | {
+                "status": Status.EXCLUDED,
+                "exclude_reason": decision.exclude_reason,
+                "suggestion": EXCLUDE,
+                "updated_at": _now(),
+            }
+        )
+        if item.note_path:
+            vault.remove_note(self.config, item.note_path)
+            excluded.note_path = None
+            self._commit(f"alaseo: {item.id} 제외")
+        self.db.save(excluded)
+        self._record(
+            item.id,
+            EventType.EXCLUDED,
+            {"reason": decision.exclude_reason, "confidence": decision.confidence},
+        )
+        return excluded
+
+    def _why_not_route(
+        self, decision: Decision, exclude: ExcludeOption | None = None
+    ) -> str | None:
+        """자동으로 보내면 안 되는 이유. 보내도 되면 None.
+
+        분류기(LLM)의 말을 그대로 믿지 않고 core가 한 번 더 확인한다. 프롬프트 인젝션으로
+        엉뚱한 이름이 나와도, 설정에 있는 목적지가 아니면 절대 보내지 않는다.
+        '제외'는 가져오기에서 허락했을 때만 받아들인다.
+        """
+        allowed_exclude = exclude is not None and decision.destination == EXCLUDE
+        if self.config.destination(decision.destination) is None and not allowed_exclude:
+            return "unknown_destination"
+        if decision.confidence < self.config.routing.min_confidence:
+            return "low_confidence"
+        return None
+
+    def _decision_fields(
+        self, decision: Decision, exclude: ExcludeOption | None = None
+    ) -> dict[str, Any]:
+        def known(name: str) -> bool:
+            return self.config.destination(name) is not None
+
+        suggestion = decision.destination if known(decision.destination) else None
+        if exclude is not None and decision.destination == EXCLUDE:
+            suggestion = EXCLUDE  # 확인 화면에서 "제외할까요?"로 보인다
+        return {
+            "tags": decision.tags,
+            "summary": decision.summary,
+            "suggestion": suggestion,
+            "exclude_reason": decision.exclude_reason,
+            "confidence": decision.confidence,
+            "runner_up": decision.runner_up
+            if decision.runner_up and known(decision.runner_up)
+            else None,
+        }
 
     # ---- 목적지로 보내기 ----
     def route(
         self, item_id: str, destination_name: str, *, decision: Decision | None = None
     ) -> Item:
+        """목적지로 보낸다. decision이 없으면 사람이 직접 보낸 것으로 기록한다(정답 라벨)."""
         destination = self.config.destination(destination_name)
         if destination is None:
             names = ", ".join(d.name for d in self.config.destinations)
@@ -112,14 +395,21 @@ class Alaseo:
         item = self.db.get(item_id)
         if item.status == Status.ROUTED:
             raise AlaseoError(f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다.")
+        if item.status == Status.BLOCKED:
+            raise AlaseoError(
+                f"{item.id}는 비밀값이 보여 막힌 자료라 글이 저장돼 있지 않습니다. "
+                "비밀값을 지우고 다시 던지세요."
+            )
 
         updates: dict = {
             "status": Status.ROUTED,
             "destination": destination.name,
             "updated_at": _now(),
         }
+        if item.status == Status.EXCLUDED:
+            updates["exclude_reason"] = None  # 제외에서 건져 냄
         if decision is not None:
-            updates |= {"tags": decision.tags, "summary": decision.summary}
+            updates |= self._decision_fields(decision)
         routed = item.model_copy(update=updates)
 
         # 목적지 플러그인을 모두 실행한다. 하나라도 실패하면 DB는 그대로(inbox에 남음).
@@ -135,16 +425,143 @@ class Alaseo:
             routed.note_path = new_note
 
         self.db.save(routed)
-        vault.commit(self.config.vault_path, f"alaseo: {item.id} → {destination.name}")
+        if decision is not None:
+            self._record(
+                item.id,
+                EventType.ROUTED,
+                {"destination": destination.name, "confidence": decision.confidence},
+            )
+        else:
+            # 사람이 고른 목적지 = 정답. 모델 제안과 같았는지도 남겨 두면 나중에 정확도를 잴 수 있다.
+            self._record(
+                item.id,
+                EventType.MANUAL_ROUTE,
+                {
+                    "destination": destination.name,
+                    "previous_status": item.status.value,
+                    "suggestion": item.suggestion,
+                    "runner_up": item.runner_up,
+                    "confidence": item.confidence,
+                    "agreed_with_model": (
+                        item.suggestion == destination.name if item.suggestion else None
+                    ),
+                },
+            )
+        self._commit(f"alaseo: {item.id} → {destination.name}")
         return routed
 
     def _is_vault_file(self, location: str) -> bool:
         path = Path(location)
         return not path.is_absolute() and (self.config.vault_path / path).is_file()
 
+    # ---- 가져오기 ----
+    def file_input(self, name: str) -> FileInput:
+        plugin = self.registry.create("inputs", name)
+        if not callable(getattr(plugin, "read", None)):
+            raise AlaseoError(f"입력 플러그인 '{name}'은 파일 가져오기(read)를 지원하지 않습니다.")
+        return plugin
+
+    def read_records(self, name: str, path: Path) -> list[ImportRecord]:
+        if not path.is_file():
+            raise AlaseoError(f"파일이 없습니다: {path}")
+        return list(self.file_input(name).read(path, self.ctx))
+
+    def exclude_option(self) -> ExcludeOption | None:
+        settings = self.config.import_
+        if not settings.allow_exclude:
+            return None
+        return ExcludeOption(rules=settings.exclude_rules, reasons=list(settings.exclude_reasons))
+
+    def prompt_tokens(self, cand: Candidate, source: str) -> tuple[int, int]:
+        """이 자료를 판단할 때 보낼 (고정 부분, 바뀌는 부분) 입력 토큰 어림값.
+
+        고정 부분 = 시스템 프롬프트 + 답 형식(스키마). 분류기가 prompt_parts를 안 주면 (0, 0).
+        """
+        prompt_parts = getattr(self.classifier, "prompt_parts", None)
+        if not callable(prompt_parts):
+            return 0, 0
+        item = self._new_import_item(cand, source)
+        system, user = prompt_parts(
+            item, self.config.destinations, self.ctx, exclude=self.exclude_option()
+        )
+        return estimate_tokens(system) + SCHEMA_OVERHEAD_TOKENS, estimate_tokens(user)
+
+    def run_import(
+        self,
+        plan: ImportPlan,
+        source: str,
+        on_item: Callable[[Item], None] | None = None,
+    ) -> list[Item]:
+        """계획대로 가져온다: 막힌 것은 DB에만 기록, 나머지는 판단해서 보내거나 제외하거나 inbox에.
+
+        판단(API 호출)은 import.concurrency개씩 동시에 하고, DB·vault 쓰기는 이 스레드에서만 한다
+        (SQLite 연결은 한 스레드에서만 쓰는 것이 안전하다). git commit은 끝에 한 번만 한다.
+        중간에 멈추면 아직 판단하지 않은 메시지는 기록되지 않으므로, 다시 가져오면 이어서 한다.
+        """
+        exclude = self.exclude_option()
+        results: list[Item] = []
+        self._defer_commit = True
+        try:
+            for cand, hits in plan.blocked:
+                item = self._new_import_item(cand, source)
+                self._record(item.id, EventType.THROWN, {"source": source, "kind": "text"})
+                blocked = self._block(item, cand.text, hits)
+                self.db.add_source_keys(item.id, source, cand.keys)
+                results.append(blocked)
+                if on_item:
+                    on_item(blocked)
+
+            if plan.to_classify:
+                _ = self.classifier  # 분류기를 먼저 고른다 (경고도 한 번만, 스레드 밖에서)
+            items = [self._new_import_item(c, source) for c in plan.to_classify]
+            workers = self.config.import_.concurrency
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(self._decide, item, exclude): (item, cand)
+                           for item, cand in zip(items, plan.to_classify, strict=True)}  # fmt: skip
+                for future in as_completed(futures):
+                    item, cand = futures[future]
+                    self.db.save(item)
+                    self.db.add_source_keys(item.id, source, cand.keys)
+                    self._record(
+                        item.id,
+                        EventType.THROWN,
+                        {"source": source, "kind": "text", "messages": cand.messages},
+                    )
+                    done = self._apply(item, future.result(), exclude)
+                    results.append(done)
+                    if on_item:
+                        on_item(done)
+        finally:
+            self._defer_commit = False
+            vault.commit(self.config.vault_path, f"alaseo: {source}에서 {len(results)}개 가져옴")
+        return sorted(results, key=lambda i: i.created_at)
+
+    def _new_import_item(self, cand: Candidate, source: str) -> Item:
+        created = cand.created_at
+        if created.tzinfo is None:
+            created = created.astimezone()  # 파일의 시간은 이 컴퓨터의 시간대로 본다
+        item = Item(
+            id=new_item_id(created),
+            created_at=created,
+            source=source,
+            kind="text",
+            raw_text=cand.text,
+        )
+        item.text = self._extractor_for("text").extract(item, self.ctx)
+        return item
+
     # ---- 조회 ----
     def inbox(self) -> list[Item]:
         return self.db.list_by_status(Status.INBOX, Status.NEEDS_REVIEW)
 
+    def blocked(self) -> list[Item]:
+        return self.db.list_by_status(Status.BLOCKED)
+
+    def excluded(self) -> list[Item]:
+        return self.db.list_by_status(Status.EXCLUDED)
+
     def get(self, item_id: str) -> Item:
         return self.db.get(item_id)
+
+    def history(self, item_id: str) -> list[Event]:
+        return self.db.events(item_id=self.db.get(item_id).id)

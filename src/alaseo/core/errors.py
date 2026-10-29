@@ -19,3 +19,11 @@ class PluginNotFoundError(AlaseoError):
 
 class ItemNotFoundError(AlaseoError):
     """해당 id의 자료가 없음."""
+
+
+class SecretMissingError(AlaseoError):
+    """설정에 적힌 이름의 API 키 파일이 없음. 메시지에 키 값은 절대 넣지 않는다."""
+
+
+class ProviderError(AlaseoError):
+    """LLM 공급자 호출 실패 (네트워크, 인증, 거절, 잘린 답 ...). 자료는 inbox에 남는다."""

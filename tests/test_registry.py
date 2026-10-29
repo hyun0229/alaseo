@@ -4,7 +4,7 @@ import pytest
 
 from alaseo.core.errors import PluginNotFoundError
 from alaseo.core.registry import Registry
-from alaseo.spec import Classifier, Destination, Extractor
+from alaseo.spec import Classifier, Destination, Extractor, ModelProvider
 
 
 def test_builtin_plugins_come_from_entry_points():
@@ -19,22 +19,25 @@ def test_builtin_plugins_follow_protocols():
     registry = Registry.discover()
     assert isinstance(registry.create("extractors", "text"), Extractor)
     assert isinstance(registry.create("classifiers", "noop"), Classifier)
+    assert isinstance(registry.create("classifiers", "llm"), Classifier)
+    assert isinstance(registry.create("providers", "anthropic"), ModelProvider)
+    assert isinstance(registry.create("providers", "openai-compat"), ModelProvider)
     assert isinstance(registry.create("destinations", "vault"), Destination)
 
 
 def test_missing_plugin_gives_install_hint():
     registry = Registry.discover()
     with pytest.raises(PluginNotFoundError) as exc:
-        registry.create("classifiers", "llm")
+        registry.create("classifiers", "magic")
     message = str(exc.value)
     assert "설치돼 있지 않습니다" in message
-    assert "uv add alaseo-llm" in message
+    assert "uv add alaseo-magic" in message
     assert "noop" in message  # 설치된 것 목록
 
 
 def test_fallback_list_uses_first_installed():
     registry = Registry.discover()
-    plugin = registry.create_first("classifiers", ["llm", "noop"])
+    plugin = registry.create_first("classifiers", ["magic", "noop"])
     assert plugin.name == "noop"
 
 

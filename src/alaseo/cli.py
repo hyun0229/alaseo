@@ -4,18 +4,22 @@ CLI는 얇게 둔다. 실제 일은 core.pipeline.Alaseo가 하고, 여기서는
 나중에 웹 화면과 MCP도 같은 Alaseo를 부른다.
 """
 
+import json
 import sys
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from alaseo.core import evaluate, importer
 from alaseo.core.config import load_config, resolve_config_path, write_initial_config
 from alaseo.core.errors import AlaseoError
-from alaseo.core.models import Item
-from alaseo.core.pipeline import Alaseo
+from alaseo.core.models import Event, EventType, Item, Status
+from alaseo.core.pipeline import Alaseo, make_context, pick_classifier
 from alaseo.core.registry import Registry
 from alaseo.core.vault import init_vault
 from alaseo.spec import SLOTS
@@ -26,6 +30,9 @@ app = typer.Typer(
     add_completion=False,
     pretty_exceptions_enable=False,
 )
+
+eval_app = typer.Typer(help="정확도 확인. vault에는 아무것도 쓰지 않는다.", no_args_is_help=True)
+app.add_typer(eval_app, name="eval")
 
 _state: dict[str, Path | None] = {"config": None}
 
@@ -53,6 +60,10 @@ def _fail(message: str) -> None:
     raise typer.Exit(1)
 
 
+def _warn(message: str) -> None:
+    typer.secho(f"경고: {message}", fg=typer.colors.YELLOW, err=True)
+
+
 @contextmanager
 def _app() -> Iterator[Alaseo]:
     """설정을 읽어 본체를 만든다. 사용자가 고칠 수 있는 오류는 traceback 없이 보여 준다."""
@@ -64,12 +75,37 @@ def _app() -> Iterator[Alaseo]:
         _fail(str(exc))
     finally:
         if alaseo is not None:
+            for warning in alaseo.warnings:
+                _warn(warning)
             alaseo.close()
 
 
 def _one_line(item: Item, width: int = 50) -> str:
     text = " ".join((item.text or item.raw_text).split())
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _decision_line(item: Item) -> str:
+    """던지기·판단 결과 한 줄. 예: 20261028-...-a3f9 → 일정 (확신 0.95)  롤드컵 약속"""
+    summary = item.summary or _one_line(item)
+    if item.status == Status.ROUTED:
+        conf = f" (확신 {item.confidence:.2f})" if item.confidence is not None else ""
+        return f"{item.id} → {item.destination}{conf}  {summary}"
+    if item.status == Status.BLOCKED:
+        return f"{item.id} [막힘: {', '.join(item.blocked_rules)}]  {item.summary}"
+    if item.status == Status.EXCLUDED:
+        conf = f" {item.confidence:.2f}" if item.confidence is not None else ""
+        return f"{item.id} [제외: {item.exclude_reason}{conf}]  {summary}"
+    if item.status == Status.NEEDS_REVIEW:
+        guess = f"제안: {item.suggestion or '?'}"
+        if item.exclude_reason:
+            guess += f"({item.exclude_reason})"
+        if item.confidence is not None:
+            guess += f" {item.confidence:.2f}"
+        if item.runner_up:
+            guess += f", 다음 후보: {item.runner_up}"
+        return f"{item.id} [확인 필요] {guess}  {summary}"
+    return f"{item.id} [inbox]  {summary}"
 
 
 @app.command()
@@ -101,15 +137,50 @@ def throw(
     ] = None,
     hint: Annotated[str | None, typer.Option("--hint", help="힌트 한마디 (예: 학원)")] = None,
 ) -> None:
-    """텍스트를 inbox에 던진다."""
+    """텍스트를 던진다. 분류기가 바로 판단해서 보내거나, 확신이 낮으면 inbox에 남겨 묻는다."""
     if text is None or text == "-":
         if sys.stdin.isatty():
             _fail('던질 텍스트를 주세요. 예: alaseo throw "오늘 밤 롤드컵 약속"')
         text = sys.stdin.read()
     with _app() as alaseo:
         item = alaseo.throw(text, hint=hint)
-    where = f"→ {item.destination}" if item.destination else f"[{item.status.value}]"
-    typer.echo(f"{item.id} {where}  {_one_line(item)}")
+        if item.status == Status.BLOCKED:
+            typer.secho(
+                f"막음: 비밀값으로 보이는 것이 있습니다 ({', '.join(item.blocked_rules)}).\n"
+                "  LLM에 보내지 않았고 vault·git에도 쓰지 않았습니다. 가린 미리보기만 DB에 남겼습니다.\n"
+                f"  미리보기: {item.summary}\n"
+                "  비밀값을 빼고 다시 던지세요. 목록: alaseo blocked",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+            typer.echo(_decision_line(item))
+            return
+        typer.echo(_decision_line(item))
+        if item.status == Status.NEEDS_REVIEW:
+            typer.echo(f"  보내려면: alaseo route {item.id[-4:]} <목적지>")
+
+
+@app.command()
+def classify(
+    item_id: Annotated[str | None, typer.Argument(help="자료 id (끝 4자리만 써도 됨)")] = None,
+    inbox: Annotated[
+        bool, typer.Option("--inbox", help="inbox의 모든 자료를 다시 판단한다")
+    ] = False,
+) -> None:
+    """inbox에 있는 자료를 (다시) 판단한다. LLM을 부르므로 개수만큼 비용이 든다."""
+    if (item_id is None) == (not inbox):
+        _fail("자료 id 하나 또는 --inbox 중 하나만 주세요.")
+    with _app() as alaseo:
+        if inbox:
+            items = alaseo.inbox()
+            if not items:
+                typer.echo("inbox가 비어 있습니다.")
+                return
+            typer.echo(f"{len(items)}개를 판단합니다.")
+            for item in items:
+                typer.echo(_decision_line(alaseo.classify(item.id)))
+        else:
+            typer.echo(_decision_line(alaseo.classify(item_id)))
 
 
 @app.command()
@@ -122,15 +193,19 @@ def inbox() -> None:
         return
     for item in items:
         hint = f" (힌트: {item.hint})" if item.hint else ""
-        mark = " [확인 필요]" if item.status.value == "needs_review" else ""
+        mark = ""
+        if item.status == Status.NEEDS_REVIEW:
+            guess = f"{item.suggestion}? {item.confidence:.2f}" if item.suggestion else "?"
+            mark = f" [확인 필요: {guess}]" if item.confidence is not None else " [확인 필요]"
         typer.echo(f"{item.id}{mark}  {_one_line(item)}{hint}")
 
 
 @app.command()
 def show(item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 써도 됨)")]) -> None:
-    """자료 하나를 자세히 보여 준다."""
+    """자료 하나를 자세히 보여 준다. 처리 기록(던짐 → 판단 → 보냄)도 함께."""
     with _app() as alaseo:
         item = alaseo.get(item_id)
+        events = alaseo.history(item.id)
     fields = {
         "id": item.id,
         "들어온 때": item.created_at.isoformat(timespec="seconds"),
@@ -141,6 +216,13 @@ def show(item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 
         "목적지": item.destination,
         "태그": ", ".join(item.tags) or None,
         "요약": item.summary,
+        "모델 제안": (
+            f"{item.suggestion} (확신 {item.confidence:.2f}, 다음 후보: {item.runner_up or '-'})"
+            if item.suggestion and item.confidence is not None
+            else None
+        ),
+        "제외 이유": item.exclude_reason,
+        "막힌 규칙": ", ".join(item.blocked_rules) or None,
         "노트": item.note_path,
         "원본": item.original_path,
     }
@@ -148,7 +230,60 @@ def show(item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 
         if value:
             typer.echo(f"{key}: {value}")
     typer.echo("")
-    typer.echo(item.text or item.raw_text)
+    if item.status == Status.BLOCKED:
+        typer.echo(f"(글은 저장하지 않았습니다. 가린 미리보기: {item.summary})")
+    else:
+        typer.echo(item.text or item.raw_text)
+    if events:
+        typer.echo("")
+        typer.secho("처리 기록:", bold=True)
+        for event in events:
+            typer.echo(f"  {event.ts:%Y-%m-%d %H:%M:%S}  {_event_text(event)}")
+
+
+def _event_text(event: Event) -> str:
+    """처리 기록 한 줄."""
+    d = event.data
+    match event.type:
+        case EventType.THROWN:
+            hint = f", 힌트: {d['hint']}" if d.get("hint") else ""
+            return f"던짐 ({d.get('source')}{hint})"
+        case EventType.CLASSIFIED:
+            if "destination" not in d:
+                return f"판단 보류 ({d.get('classifier')})"
+            who = d.get("classifier", "?") + (f"/{d['model']}" if d.get("model") else "")
+            text = f"판단 {who}: {d['destination']} {d.get('confidence', 0):.2f}"
+            if d.get("exclude_reason"):
+                text += f" ({d['exclude_reason']})"
+            if d.get("runner_up"):
+                text += f" (다음: {d['runner_up']})"
+            if "input_tokens" in d:
+                text += f"  토큰 {d['input_tokens']}+{d['output_tokens']}"
+                if d.get("cache_read_tokens"):
+                    text += f" (캐시 읽기 {d['cache_read_tokens']})"
+            if d.get("cost_usd") is not None:
+                text += f"  ${d['cost_usd']:.6f}"
+            if d.get("reason"):
+                text += f"\n{'':22}이유: {d['reason']}"
+            return text
+        case EventType.ROUTED:
+            return f"자동으로 보냄 → {d.get('destination')}"
+        case EventType.NEEDS_REVIEW:
+            why = {"low_confidence": "확신 낮음", "unknown_destination": "모르는 목적지"}
+            return (
+                f"확인 필요 ({why.get(d.get('why'), d.get('why'))}, 기준 {d.get('min_confidence')})"
+            )
+        case EventType.MANUAL_ROUTE:
+            agreed = d.get("agreed_with_model")
+            note = {True: ", 모델 제안과 같음", False: f", 모델 제안은 {d.get('suggestion')}"}
+            return f"직접 보냄 → {d.get('destination')}{note.get(agreed, '')}"
+        case EventType.ERROR:
+            return f"오류: {d.get('error')}"
+        case EventType.BLOCKED:
+            return f"막음 (비밀값 의심: {', '.join(d.get('rules', []))})"
+        case EventType.EXCLUDED:
+            return f"제외 ({d.get('reason')}, 확신 {d.get('confidence', 0):.2f})"
+    return f"{event.type.value} {json.dumps(d, ensure_ascii=False)}"
 
 
 @app.command()
@@ -156,10 +291,139 @@ def route(
     item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 써도 됨)")],
     destination: Annotated[str, typer.Argument(help="목적지 이름 (설정의 destinations)")],
 ) -> None:
-    """자료를 직접 목적지로 보낸다."""
+    """자료를 직접 목적지로 보낸다. 제외(excluded)된 자료를 건져 낼 때도 쓴다."""
     with _app() as alaseo:
         item = alaseo.route(item_id, destination)
     typer.echo(f"{item.id} → {item.destination}  ({item.note_path})")
+
+
+@app.command()
+def blocked() -> None:
+    """비밀값이 보여 막힌 자료 (가린 미리보기와 걸린 규칙만 보여 준다)."""
+    with _app() as alaseo:
+        items = alaseo.blocked()
+    if not items:
+        typer.echo("막힌 자료가 없습니다.")
+        return
+    for item in items:
+        typer.echo(f"{item.id}  [{', '.join(item.blocked_rules)}]  {item.summary}")
+    typer.echo(
+        f"\n{len(items)}개. 글은 저장돼 있지 않습니다. 필요하면 비밀값을 빼고 다시 던지세요."
+    )
+
+
+@app.command()
+def excluded() -> None:
+    """가져오기에서 분류기가 제외한 자료 (DB에만 있음). 건지려면: alaseo route <id> <목적지>"""
+    with _app() as alaseo:
+        items = alaseo.excluded()
+    if not items:
+        typer.echo("제외된 자료가 없습니다.")
+        return
+    for item in items:
+        conf = f" {item.confidence:.2f}" if item.confidence is not None else ""
+        typer.echo(
+            f"{item.id}  [{item.exclude_reason}{conf}]  {item.created_at:%Y-%m-%d}  {_one_line(item)}"
+        )
+    typer.echo(f"\n{len(items)}개. 건지려면: alaseo route <id 끝 4자리> <목적지>")
+
+
+# ---- 가져오기 ----
+def _print_plan(plan: importer.ImportPlan, merge_within: int | None) -> None:
+    typer.secho("미리보기 (아직 API를 부르지 않았습니다)", bold=True)
+    w = max(_width(label) for label, _ in plan.steps) + 2
+    typer.echo(_pad("읽은 메시지", w) + f"{plan.total:>6}")
+    left = plan.total
+    for label, removed in plan.steps:
+        left -= removed
+        typer.echo(_pad(label, w) + f"{-removed:>6}   → {left}")
+    typer.secho(_pad("판단할 자료", w) + f"{len(plan.to_classify):>6}", bold=True)
+    if plan.blocked:
+        rules = ", ".join(f"{r} {n}" for r, n in plan.blocked_by_rule.most_common())
+        typer.echo(f"  막힘 규칙별: {rules}  (한 자료가 여러 규칙에 걸릴 수 있음)")
+    if not merge_within:
+        typer.echo(
+            "  묶기를 켜면(--merge-within): "
+            + ", ".join(f"{m}분 → {n}개 줄어듦" for m, n in plan.merge_preview.items())
+        )
+    typer.echo(
+        f"  예상 토큰: 입력 약 {plan.est_input_tokens:,} + 출력 약 {plan.est_output_tokens:,}"
+    )
+    if plan.est_cost_usd is not None:
+        typer.echo(
+            f"  예상 비용: 약 ${plan.est_cost_usd:.4f}"
+            f" (프롬프트 캐시가 맞으면 약 ${plan.est_cost_cached_usd:.4f})"
+            "  — 어림값, 설정 llm.price_per_mtok 기준"
+        )
+
+
+@app.command("import")
+def import_(
+    source: Annotated[str, typer.Argument(help="입력 플러그인 이름 (예: kakaotalk)")],
+    file: Annotated[Path, typer.Argument(help="내보내기 파일")],
+    limit: Annotated[int | None, typer.Option(help="앞에서부터 N개만 (거른 뒤 기준)")] = None,
+    since: Annotated[str | None, typer.Option(help="이 날짜(YYYY-MM-DD)부터의 메시지만")] = None,
+    sample: Annotated[
+        int | None, typer.Option(help="해마다 고르게 N개 표본 (거른 뒤 기준)")
+    ] = None,
+    seed: Annotated[int, typer.Option(help="표본을 뽑을 때의 seed (같으면 같은 표본)")] = 0,
+    merge_within: Annotated[
+        int | None, typer.Option("--merge-within", help="N분 안에 이어 보낸 메시지를 하나로 묶기")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="미리보기만 하고 멈춘다 (API 안 부름)")
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="확인 없이 진행")] = False,
+) -> None:
+    """내보내기 파일(카카오톡 대화 등)을 한꺼번에 가져온다. API를 부르기 전에 미리보기와 비용을 보여 준다."""
+    if limit is not None and sample is not None:
+        _fail("--limit과 --sample은 함께 쓸 수 없습니다.")
+    try:
+        since_date = date.fromisoformat(since) if since else None
+    except ValueError:
+        _fail(f"--since 날짜 형식은 YYYY-MM-DD 입니다: {since}")
+    with _app() as alaseo:
+        records = alaseo.read_records(source, file)
+        plan = importer.plan_import(
+            records,
+            config=alaseo.config,
+            known_keys=alaseo.db.known_source_keys(source),
+            screen=alaseo.screen,
+            prompt_tokens=lambda c: alaseo.prompt_tokens(c, source),
+            since=since_date,
+            limit=limit,
+            sample=sample,
+            seed=seed,
+            merge_within=merge_within,
+        )
+        _print_plan(plan, merge_within)
+        if dry_run:
+            typer.echo("--dry-run: 여기서 멈춥니다.")
+            return
+        if not plan.to_classify and not plan.blocked:
+            typer.echo("가져올 것이 없습니다.")
+            return
+        if not yes and not typer.confirm(f"{len(plan.to_classify)}개를 판단합니다. 진행할까요?"):
+            typer.echo("취소했습니다.")
+            return
+
+        counts: dict[str, int] = {}
+
+        def progress(item: Item) -> None:
+            key = item.destination if item.status == Status.ROUTED else item.status.value
+            counts[key] = counts.get(key, 0) + 1
+            typer.echo(f"  {_decision_line(item)}")
+
+        alaseo.run_import(plan, source, on_item=progress)
+        typer.echo("")
+        typer.secho("결과: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())), bold=True)
+        spent = alaseo.db.usage_for_source(source)
+        if spent and spent[0]:
+            typer.echo(
+                f"이 입력({source})으로 지금까지 쓴 토큰: 입력 {spent[0]:,}"
+                f" (+ 캐시 읽기 {spent[3]:,}) + 출력 {spent[1]:,}"
+                + (f", 추정 ${spent[2]:.4f}" if spent[2] is not None else "")
+            )
 
 
 @app.command()
@@ -174,6 +438,7 @@ def plugins() -> None:
         "extractors": config.plugins.extractor,
         "classifiers": config.plugins.classifier,
         "providers": [config.llm.provider],
+        "filters": config.plugins.filter,
         "destinations": sorted({p for d in config.destinations for p in d.send_to}),
     }
     for slot in SLOTS:
@@ -194,3 +459,118 @@ def plugins() -> None:
     typer.echo(f"로컬 플러그인 폴더: {config.local_plugin_dir}")
     for error in registry.load_errors:
         typer.secho(f"로컬 플러그인을 못 읽음: {error}", fg=typer.colors.YELLOW, err=True)
+
+
+# ---- eval ----
+def _width(text: str) -> int:
+    """터미널에서 차지하는 칸 수. 한글은 두 칸이다."""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def _pad(text: str, width: int, right: bool = False) -> str:
+    space = " " * max(width - _width(text), 0)
+    return space + text if right else text + space
+
+
+def _pct(value: float | None) -> str:
+    return "-" if value is None else f"{value * 100:.0f}%"
+
+
+def _print_metrics(metrics: dict, labels: list[str]) -> None:
+    m = metrics
+    typer.echo("")
+    typer.secho(f"정확도: {_pct(m['accuracy'])} ({m['correct']}/{m['total']})", bold=True)
+    typer.echo(
+        f"확인 필요(자동으로 안 보냄): {_pct(m['needs_review_rate'])} ({m['needs_review']}개)"
+        f"  — 그중 실제로 틀렸을 것: {m['review_caught_errors']}개"
+    )
+    typer.echo(
+        f"자동 처리 정확도: {_pct(m['auto_accuracy'])} ({m['auto_correct']}/{m['auto_routed']})"
+    )
+    if m["errors"]:
+        typer.secho(f"오류: {m['errors']}개", fg=typer.colors.RED)
+
+    typer.echo("")
+    w = max(_width(x) for x in [*labels, "목적지"]) + 2
+    typer.echo(_pad("목적지", w) + "정밀도  재현율   F1  정답수  판단수")
+    for label in labels:
+        s = m["per_label"][label]
+        typer.echo(
+            _pad(label, w)
+            + f"{_pct(s['precision']):>6}  {_pct(s['recall']):>6} {_pct(s['f1']):>5}"
+            + f"  {s['support']:>6}  {s['predicted']:>6}"
+        )
+
+    typer.echo("")
+    typer.echo("혼동 행렬 (행 = 정답, 열 = 모델 판단)")
+    cols = m["columns"]
+    cw = max(_width(c) for c in cols) + 1
+    typer.echo(_pad("", w) + "".join(_pad(c, cw, right=True) for c in cols))
+    for label in labels:
+        row = m["confusion"][label]
+        cells = [str(row[c]) if row[c] else "." for c in cols]
+        typer.echo(_pad(label, w) + "".join(_pad(c, cw, right=True) for c in cells))
+
+    typer.echo("")
+    cost = f", 추정 비용 ${m['cost_usd']:.5f}" if m["cost_usd"] is not None else ""
+    cached = f" (캐시 읽기 {m['cache_read_tokens']})" if m.get("cache_read_tokens") else ""
+    typer.echo(f"토큰: 입력 {m['input_tokens']}{cached} + 출력 {m['output_tokens']}{cost}")
+
+
+@eval_app.command("classify")
+def eval_classify(
+    dataset: Annotated[Path, typer.Argument(help="정답이 붙은 예시 자료 YAML")],
+    out: Annotated[
+        Path | None, typer.Option(help="JSON 보고서 경로 (기본: 데이터셋 옆 results/)")
+    ] = None,
+) -> None:
+    """분류기를 데이터셋에 돌려 정확도, 정밀도/재현율, 혼동 행렬, 비용을 보여 준다."""
+    warnings: list[str] = []
+    try:
+        config = load_config(_config_path())
+        data = evaluate.load_dataset(dataset, config)
+        registry = Registry.discover(config.local_plugin_dir)
+        ctx = make_context(config, registry)
+        classifier = pick_classifier(config, registry, ctx, warnings)
+    except AlaseoError as exc:
+        _fail(str(exc))
+    for warning in warnings:
+        _warn(warning)
+
+    model = f"{config.llm.provider}/{config.llm.model}" if classifier.name == "llm" else "-"
+    typer.echo(f"{len(data.items)}개를 분류기 '{classifier.name}'({model})로 판단합니다.")
+
+    def show(r: evaluate.CaseResult) -> None:
+        conf = f"{r.confidence:.2f}" if r.confidence is not None else "-"
+        auto = "" if r.auto_routed else " [확인 필요]"
+        if r.correct:
+            typer.echo(f"  O {r.id}  {r.predicted} {conf}{auto}")
+        else:
+            extra = f"  오류: {r.error}" if r.error else ""
+            typer.secho(
+                f"  X {r.id}  정답 {r.expected}, 판단 {r.predicted} {conf}{auto}{extra}",
+                fg=typer.colors.RED,
+            )
+
+    results = evaluate.run_eval(data, classifier, ctx, on_result=show)
+    labels = [d.name for d in config.destinations]
+    metrics = evaluate.compute_metrics(results, labels, config)
+    _print_metrics(metrics, labels)
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = out or dataset.parent / "results" / f"{dataset.stem}-{stamp}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "dataset": str(dataset),
+        "ran_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "classifier": classifier.name,
+        "provider": config.llm.provider,
+        "model": config.llm.model,
+        "effort": config.llm.effort,
+        "prompt_version": getattr(classifier, "prompt_version", None),
+        "min_confidence": config.routing.min_confidence,
+        "metrics": metrics,
+        "results": [r.model_dump() for r in results],
+    }
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    typer.echo(f"보고서: {path}")

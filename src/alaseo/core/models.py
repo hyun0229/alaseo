@@ -1,4 +1,4 @@
-"""자료(Item)와 판단 결과(Decision).
+"""자료(Item), 판단 결과(Decision), 처리 기록(Event), LLM 호출 결과(Completion).
 
 Item 하나가 "던져진 것 하나"다. 텍스트든 사진이든 PDF든 같은 모양으로 다룬다.
 그래야 입력·추출·판단·목적지 플러그인이 서로를 몰라도 Item만 주고받으며 이어진다.
@@ -7,6 +7,7 @@ Item 하나가 "던져진 것 하나"다. 텍스트든 사진이든 PDF든 같�
 import secrets
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +16,8 @@ class Status(StrEnum):
     INBOX = "inbox"  # 막 들어옴. 아직 아무 데도 안 보냄
     NEEDS_REVIEW = "needs_review"  # 판단했지만 확신이 낮음. 사용자에게 물어야 함
     ROUTED = "routed"  # 목적지로 보냄
+    BLOCKED = "blocked"  # 비밀값(API 키, 비밀번호 ...)이 보여서 막음. 글은 저장하지 않는다
+    EXCLUDED = "excluded"  # 가져오기 때 분류기가 '제외'를 고름. DB에만 있고 vault에는 없다
 
 
 def new_item_id(now: datetime) -> str:
@@ -37,11 +40,48 @@ class Item(BaseModel):
     destination: str | None = None
     tags: list[str] = Field(default_factory=list)
     summary: str | None = None
+    # 분류기의 마지막 판단. 확인 화면에서 "모델은 이렇게 생각했다"를 보여 주려고 남긴다.
+    suggestion: str | None = Field(default=None, description="분류기가 고른 목적지")
+    confidence: float | None = Field(default=None, description="그 판단의 확신(0~1)")
+    runner_up: str | None = Field(default=None, description="두 번째 후보 목적지")
     original_path: str | None = Field(
         default=None, description="원본 파일(사진·PDF)의 vault 안 상대 경로"
     )
     note_path: str | None = Field(default=None, description="마크다운 노트의 vault 안 상대 경로")
+    exclude_reason: str | None = Field(default=None, description="제외(excluded)된 이유")
+    blocked_rules: list[str] = Field(
+        default_factory=list, description="막힌(blocked) 자료가 걸린 거르개 규칙 이름들"
+    )
     updated_at: datetime | None = None
+
+
+class Usage(BaseModel):
+    """LLM 한 번 부를 때 쓴 토큰 수. 비용은 이것과 설정의 가격으로 계산한다."""
+
+    input_tokens: int = 0  # 캐시를 쓰지 않은 입력 토큰
+    output_tokens: int = 0
+    # 프롬프트 캐시 (Anthropic). 같은 시스템 프롬프트를 되풀이해 보낼 때 싸진다.
+    cache_read_input_tokens: int = 0  # 캐시에서 읽음 (입력 가격의 약 0.1배)
+    cache_creation_input_tokens: int = 0  # 캐시에 씀 (입력 가격의 약 1.25배)
+
+
+class Completion(BaseModel):
+    """모델 공급자가 돌려주는 것: 스키마에 맞춘 JSON(dict)과 토큰 사용량."""
+
+    data: dict[str, Any]
+    usage: Usage = Field(default_factory=Usage)
+    model: str = Field(description="실제로 답한 모델 id")
+
+
+class FilterHit(BaseModel):
+    """거르개(filter)가 찾은 것 하나: 어떤 규칙에, 글의 어디(start~end)가 걸렸는지.
+
+    걸린 글자 자체는 담지 않는다. 위치만 있으면 core가 가려서(mask) 보여 줄 수 있다.
+    """
+
+    rule: str
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
 
 
 class Decision(BaseModel):
@@ -52,3 +92,47 @@ class Decision(BaseModel):
     reason: str = ""
     tags: list[str] = Field(default_factory=list)
     summary: str | None = None
+    runner_up: str | None = Field(default=None, description="두 번째 후보. 확인 화면에서 쓴다")
+    exclude_reason: str | None = Field(
+        default=None, description="destination이 '제외'일 때 그 이유 (가져오기에서만)"
+    )
+    # 아래는 처리 기록(events)에 남길 정보. LLM을 안 쓰는 분류기는 비워 둔다.
+    model: str | None = None
+    usage: Usage | None = None
+    meta: dict[str, Any] = Field(
+        default_factory=dict, description="분류기가 기록에 남기고 싶은 것 (프롬프트 버전 등)"
+    )
+
+
+class EventType(StrEnum):
+    """처리 기록의 종류. 자료 하나가 어떤 일을 겪었는지 시간순으로 남긴다."""
+
+    THROWN = "thrown"  # 던져짐
+    CLASSIFIED = "classified"  # 분류기가 판단함 (모델, 토큰, 비용, 판단 내용)
+    ROUTED = "routed"  # 분류기 판단으로 자동으로 보냄
+    NEEDS_REVIEW = "needs_review"  # 확신이 낮아 사람에게 물음
+    MANUAL_ROUTE = "manual_route"  # 사람이 직접 보냄 = 정답 라벨 (나중에 정확도 계산에 쓴다)
+    ERROR = "error"  # 판단 중 오류
+    BLOCKED = "blocked"  # 비밀값이 보여 막음 (가린 미리보기와 규칙 이름만 남긴다)
+    EXCLUDED = "excluded"  # 분류기가 '제외'를 고름 (가져오기에서만)
+
+
+class Event(BaseModel):
+    id: int | None = None
+    item_id: str
+    ts: datetime
+    type: EventType
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ImportRecord(BaseModel):
+    """가져오기 입력 플러그인이 파일에서 읽은 메시지(또는 글) 하나.
+
+    kind가 "text"가 아니면(사진, 동영상, 이모티콘, 파일 이름만 ...) core가 API 없이 버린다.
+    그래서 입력 플러그인은 "이건 사진 알림이다"처럼 형식만 알려 주고, 버릴지는 core가 정한다.
+    """
+
+    created_at: datetime
+    text: str
+    sender: str | None = Field(default=None, description="보낸 사람. 중복 확인 열쇠에만 쓴다")
+    kind: str = Field(default="text", description="text, photo, video, emoticon, file ...")
