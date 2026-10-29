@@ -3,6 +3,7 @@
 대화는 모두 지어낸 합성 데이터다. LLM은 가짜 공급자를 쓴다.
 """
 
+import hashlib
 import subprocess
 from datetime import date, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from alaseo.core.config import EXCLUDE
 from alaseo.core.importer import (
     Candidate,
     merge_bursts,
+    near_duplicates,
     plan_import,
     source_key,
     stratified_sample,
@@ -291,5 +293,175 @@ def test_cli_import_rejects_bad_options(cli, talk_file: Path):
     assert both.exit_code == 1
     missing = cli("import", "kakaotalk", "/없는/파일.txt", "--dry-run")
     assert missing.exit_code == 1 and "파일이 없습니다" in missing.output
-    unknown = cli("import", "telegram", str(talk_file), "--dry-run")
+    unknown = cli("import", "없는입력", str(talk_file), "--dry-run")
     assert unknown.exit_code == 1 and "설치돼 있지 않습니다" in unknown.output
+    not_file = cli("import", "telegram", str(talk_file), "--dry-run")  # 계속 도는 입력
+    assert not_file.exit_code == 1 and "read" in not_file.output
+
+
+# ---- 비슷한 글 중복, 앞뒤 메시지(context), 확신 낮은 지난 자료(archive), 원본 파일 보관 ----
+def test_near_duplicates_keep_only_latest():
+    texts = [
+        "면접 준비: 자기소개 1분, 지원 동기, 프로젝트 설명",  # 0 → 2와 거의 같음
+        "완전히 다른 내용의 메모입니다 여기에",  # 1
+        "면접 준비: 자기소개 1분, 지원 동기, 프로젝트 설명!",  # 2 (고쳐 쓴 최신)
+        "짧은 글 1",  # 3: 너무 짧아 검사 안 함
+        "짧은 글 2",  # 4
+    ]
+    assert near_duplicates(texts, 0.9, 15) == {0}
+    assert near_duplicates(texts, 0.8, 1) == {0, 3}  # 짧은 글도 보면 3이 4와 83% 비슷
+    assert near_duplicates(texts, 1.0, 15) == set()
+
+
+def test_plan_reports_near_duplicates_and_attaches_context(alaseo: Alaseo):
+    records = [
+        _rec("2025-03-01T09:00", "어제 회의 내용 정리: 일정 조정, 예산 검토, 담당자 지정"),
+        _rec("2025-03-01T09:01", "비번 Qwer1234!"),  # 비밀값 → 참고 글에서도 빠진다
+        _rec("2025-03-01T09:02", "사진", kind="photo"),  # 버린 메시지 → 참고 글에도 없다
+        _rec("2025-03-01T09:03", "그거 3시"),
+        _rec("2025-03-01T09:04", "어제 회의 내용 정리: 일정 조정, 예산 검토, 담당자 지정함"),
+        _rec("2025-03-02T10:00", "다음 날 메모"),
+    ]
+    plan = _plan(alaseo, records=records)
+    assert dict(plan.steps)["비슷한 글 중복 (90% 이상, 최신만 남김)"] == 1
+    by_text = {c.text: c for c in plan.to_classify}
+    target = by_text["그거 3시"]
+    assert target.context_before == []  # 09:00은 비슷한 글로 버려짐, 09:01은 비밀값
+    assert target.context_after == [
+        "09:04 어제 회의 내용 정리: 일정 조정, 예산 검토, 담당자 지정함"
+    ]
+    assert by_text["다음 날 메모"].context_before == []  # 다른 날은 참고하지 않는다
+
+    alaseo.config.import_.context_messages = 0
+    alaseo.config.import_.near_duplicate_ratio = None
+    plain = _plan(alaseo, records=records)
+    assert all(not c.context_before and not c.context_after for c in plain.to_classify)
+    assert not any("비슷한 글" in label for label, _ in plain.steps)
+
+
+def test_context_reaches_the_model_but_is_not_stored(alaseo: Alaseo, fake_llm):
+    records = [_rec("2025-03-01T09:00", "내일 면접 장소 확인"), _rec("2025-03-01T09:05", "3시")]
+    items = alaseo.run_import(_plan(alaseo, records=records), "kakaotalk")
+    short = next(c for c in fake_llm.calls if "\n3시\n" in c["user"])
+    assert "[앞] 09:00 내일 면접 장소 확인" in short["user"]
+    item = next(i for i in items if i.text == "3시")
+    note = (alaseo.config.vault_path / item.note_path).read_text(encoding="utf-8")
+    assert "면접 장소" not in note  # 참고 글은 노트에 쓰지 않는다
+    assert alaseo.history(item.id)[1].data["context_messages"] == 1
+
+
+def test_merge_keeps_outer_context():
+    t = datetime(2025, 1, 1, 9, 0)
+    cands = [
+        Candidate(t, "a", ["a"], context_before=["08:50 x"], context_after=["09:01 b"]),
+        Candidate(
+            t.replace(minute=1), "b", ["b"], context_before=["09:00 a"], context_after=["09:30 c"]
+        ),
+    ]
+    (merged,) = merge_bursts(cands, 2)
+    assert merged.context_before == ["08:50 x"] and merged.context_after == ["09:30 c"]
+
+
+def _low(user: str) -> dict:
+    return {
+        "reason": "애매함",
+        "destination": "아이디어",
+        "runner_up": "정보",
+        "kind": "구상",
+        "value": "보통",
+        "confidence": 0.4,
+        "summary": "요약",
+        "tags": ["태그"],
+        "exclude_reason": None,
+    }
+
+
+def test_low_confidence_archive_policy(alaseo: Alaseo, fake_llm):
+    alaseo.config.import_.low_confidence = "archive"
+    alaseo.config.import_.archive_min_chars = 20
+    fake_llm.answer_for = _low
+    records = [
+        _rec("2025-01-01T09:00", "긴 메모입니다. 나중에 다시 보고 싶은 내용이 조금 있어요."),
+        _rec("2025-01-02T09:00", "짧은 메모"),
+    ]
+    long_, short = alaseo.run_import(_plan(alaseo, records=records), "kakaotalk")
+
+    assert long_.status == Status.ARCHIVED and long_.note_path.startswith("미분류/")
+    assert "추측:아이디어" in long_.tags and long_.subkind == "구상" and long_.value == "보통"
+    assert long_.suggestion == "아이디어"
+    assert (alaseo.config.vault_path / long_.note_path).is_file()
+    assert alaseo.history(long_.id)[-1].type == EventType.ARCHIVED
+    assert [i.id for i in alaseo.archived()] == [long_.id]
+
+    assert short.status == Status.SKIPPED_SHORT and short.note_path is None
+    assert "추측:아이디어" in short.tags
+    assert alaseo.history(short.id)[-1].type == EventType.SKIPPED_SHORT
+    assert alaseo.excluded() == []
+    assert [i.id for i in alaseo.excluded(include_skipped=True)] == [short.id]
+    assert alaseo.inbox() == []  # 묻지 않는다
+
+    # 사람이 옮기면 '추측' 태그가 빠지고 미분류 노트는 옮겨진다
+    moved = alaseo.route(long_.id, "정보")
+    assert moved.status == Status.ROUTED and moved.note_path.startswith("정보/")
+    assert not any(t.startswith("추측:") for t in moved.tags) and moved.subkind is None
+    assert not (alaseo.config.vault_path / long_.note_path).exists()
+    rescued = alaseo.route(short.id, "아이디어")
+    assert rescued.subkind == "구상"  # 모델 제안과 같은 곳이면 세부 종류는 남긴다
+
+
+def test_review_policy_is_default(alaseo: Alaseo, fake_llm):
+    fake_llm.answer_for = _low
+    (item,) = alaseo.run_import(
+        _plan(alaseo, records=[_rec("2025-01-01T09:00", "짧은 메모")]), "kakaotalk"
+    )
+    assert item.status == Status.NEEDS_REVIEW
+
+
+def test_import_min_confidence_only_applies_to_import(alaseo: Alaseo, fake_llm):
+    alaseo.config.import_.min_confidence = 0.35  # _low는 0.4
+    fake_llm.answer_for = _low
+    (item,) = alaseo.run_import(
+        _plan(alaseo, records=[_rec("2025-01-01T09:00", "짧은 메모")]), "kakaotalk"
+    )
+    assert item.status == Status.ROUTED and item.destination == "아이디어"
+
+    thrown = alaseo.throw("평소에 던진 메모")  # 평소 던지기는 routing.min_confidence(0.7) 그대로
+    assert thrown.status == Status.NEEDS_REVIEW
+
+
+def test_low_confidence_exclude_is_archived_with_guess(alaseo: Alaseo, fake_llm):
+    alaseo.config.import_.allow_exclude = True
+    alaseo.config.import_.low_confidence = "archive"
+    fake_llm.answer |= {"destination": EXCLUDE, "confidence": 0.5, "exclude_reason": "기타"}
+    (item,) = alaseo.run_import(
+        _plan(alaseo, records=[_rec("2025-01-01T00:00", "애매")]), "kakaotalk"
+    )
+    assert item.status == Status.SKIPPED_SHORT and "추측:제외(기타)" in item.tags
+
+
+def test_keep_import_file_copies_once(alaseo: Alaseo, talk_file: Path):
+    path, copied = alaseo.keep_import_file("kakaotalk", talk_file)
+    stored = alaseo.config.vault_path / path
+    assert (
+        copied
+        and path.startswith("files/imports/")
+        and stored.read_bytes() == talk_file.read_bytes()
+    )
+    again, copied_again = alaseo.keep_import_file("kakaotalk", talk_file)
+    assert again == path and not copied_again
+    assert len(list(stored.parent.iterdir())) == 1
+    assert alaseo.db.import_file(hashlib.sha256(talk_file.read_bytes()).hexdigest())["path"] == path
+
+
+def test_cli_import_copies_original_and_lists_skipped(cli, talk_file: Path, config_path: Path):
+    cli("init")
+    result = cli("import", "kakaotalk", str(talk_file), "--yes")
+    assert "원본 파일: files/imports/" in result.output
+    vault = config_path.parent.parent / "vault"
+    assert len(list((vault / "files" / "imports").iterdir())) == 1
+    git_files = subprocess.run(
+        ["git", "-C", str(vault), "ls-files"], capture_output=True, text=True, check=True
+    ).stdout
+    assert "files/" not in git_files  # 원본은 git에 넣지 않는다
+    assert cli("excluded", "--all").exit_code == 0
+    assert cli("archived").output.strip() == "미분류 자료가 없습니다."

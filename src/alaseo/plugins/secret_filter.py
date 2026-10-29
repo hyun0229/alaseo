@@ -9,6 +9,7 @@
 - jwt: eyJ… 로 시작하는 세 조각 토큰
 - private_key: -----BEGIN … PRIVATE KEY----- 블록
 - labeled_secret: "password: …", "비번 …", "token=…"처럼 이름표 뒤에 붙은 값
+  (주소 안의 `pwd=`는 통과: Zoom 같은 회의 초대 링크에 늘 붙어 있다)
 - connection_string: 주소 안에 아이디:비밀번호가 들어 있는 것 (postgres://user:pw@host)
 - high_entropy: 32자 이상, 대·소문자·숫자가 섞인 무작위 같은 문자열 (주소 안은 제외)
 - bank_account: 한국 계좌번호 모양 (숫자 묶음 3~4개, 전화번호·날짜 제외) 또는 은행 이름 옆 긴 숫자
@@ -167,13 +168,17 @@ def find_secrets(text: str) -> list[FilterHit]:
                 continue
             hits.append(FilterHit(rule=rule, start=m.start(), end=m.end()))
 
+    url_spans = [m.span() for m in _URL.finditer(text)]
     for m in _LABELED.finditer(text):
+        # 회의 링크(Zoom 등)의 `?pwd=…`는 링크를 아는 사람이면 누구나 들어오는 초대용 값이라 통과
+        in_url = any(s <= m.start() < e for s, e in url_spans)
+        if in_url and m.group("label").lower() == "pwd":
+            continue
         if _secret_value(m.group("label"), m.group("value")):
             hits.append(
                 FilterHit(rule="labeled_secret", start=m.start("value"), end=m.end("value"))
             )
 
-    url_spans = [m.span() for m in _URL.finditer(text)]
     for m in _TOKENISH.finditer(text):
         inside_url = any(s <= m.start() < e for s, e in url_spans)
         if not inside_url and _looks_random(m.group()):

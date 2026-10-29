@@ -5,7 +5,11 @@ CLI는 얇게 둔다. 실제 일은 core.pipeline.Alaseo가 하고, 여기서는
 """
 
 import json
+import logging
+import re
+import signal
 import sys
+import threading
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,9 +19,10 @@ from typing import Annotated
 
 import typer
 
-from alaseo.core import evaluate, importer
+from alaseo.core import evaluate, importer, pairing
 from alaseo.core.config import load_config, resolve_config_path, write_initial_config
 from alaseo.core.errors import AlaseoError
+from alaseo.core.hub import AlaseoHub
 from alaseo.core.models import Event, EventType, Item, Status
 from alaseo.core.pipeline import Alaseo, make_context, pick_classifier
 from alaseo.core.registry import Registry
@@ -33,6 +38,12 @@ app = typer.Typer(
 
 eval_app = typer.Typer(help="정확도 확인. vault에는 아무것도 쓰지 않는다.", no_args_is_help=True)
 app.add_typer(eval_app, name="eval")
+
+telegram_app = typer.Typer(help="텔레그램 봇: 주인 연결과 상태.", no_args_is_help=True)
+app.add_typer(telegram_app, name="telegram")
+
+discord_app = typer.Typer(help="디스코드 봇: 주인 연결과 상태.", no_args_is_help=True)
+app.add_typer(discord_app, name="discord")
 
 _state: dict[str, Path | None] = {"config": None}
 
@@ -85,12 +96,25 @@ def _one_line(item: Item, width: int = 50) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
+def _kind_value(item: Item) -> str:
+    """' · 면접복기 · 높음' 처럼 세부 종류와 가치. 없으면 빈 글."""
+    parts = [p for p in (item.subkind, item.value) if p]
+    return "".join(f" · {p}" for p in parts)
+
+
 def _decision_line(item: Item) -> str:
-    """던지기·판단 결과 한 줄. 예: 20261028-...-a3f9 → 일정 (확신 0.95)  롤드컵 약속"""
+    """던지기·판단 결과 한 줄. 예: 20261028-...-a3f9 → 일정 (확신 0.95) · 약속 · 보통  롤드컵 약속"""
     summary = item.summary or _one_line(item)
     if item.status == Status.ROUTED:
         conf = f" (확신 {item.confidence:.2f})" if item.confidence is not None else ""
-        return f"{item.id} → {item.destination}{conf}  {summary}"
+        return f"{item.id} → {item.destination}{conf}{_kind_value(item)}  {summary}"
+    if item.status in (Status.ARCHIVED, Status.SKIPPED_SHORT):
+        where = "미분류" if item.status == Status.ARCHIVED else "짧음, DB에만"
+        guess = next((t for t in item.tags if t.startswith("추측:")), "추측:?")
+        conf = f" {item.confidence:.2f}" if item.confidence is not None else ""
+        return f"{item.id} [{where}: {guess}{conf}]{_kind_value(item)}  {summary}"
+    if item.status == Status.PENDING_EXTRACTION:
+        return f"{item.id} [파일 저장됨, 추출 대기: {item.kind}]  {item.original_path}"
     if item.status == Status.BLOCKED:
         return f"{item.id} [막힘: {', '.join(item.blocked_rules)}]  {item.summary}"
     if item.status == Status.EXCLUDED:
@@ -104,7 +128,7 @@ def _decision_line(item: Item) -> str:
             guess += f" {item.confidence:.2f}"
         if item.runner_up:
             guess += f", 다음 후보: {item.runner_up}"
-        return f"{item.id} [확인 필요] {guess}  {summary}"
+        return f"{item.id} [확인 필요] {guess}{_kind_value(item)}  {summary}"
     return f"{item.id} [inbox]  {summary}"
 
 
@@ -214,6 +238,8 @@ def show(item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 
         "힌트": item.hint,
         "상태": item.status.value,
         "목적지": item.destination,
+        "세부 종류": item.subkind,
+        "가치": item.value,
         "태그": ", ".join(item.tags) or None,
         "요약": item.summary,
         "모델 제안": (
@@ -255,6 +281,9 @@ def _event_text(event: Event) -> str:
             text = f"판단 {who}: {d['destination']} {d.get('confidence', 0):.2f}"
             if d.get("exclude_reason"):
                 text += f" ({d['exclude_reason']})"
+            for key in ("subkind", "value"):
+                if d.get(key):
+                    text += f" · {d[key]}"
             if d.get("runner_up"):
                 text += f" (다음: {d['runner_up']})"
             if "input_tokens" in d:
@@ -283,6 +312,12 @@ def _event_text(event: Event) -> str:
             return f"막음 (비밀값 의심: {', '.join(d.get('rules', []))})"
         case EventType.EXCLUDED:
             return f"제외 ({d.get('reason')}, 확신 {d.get('confidence', 0):.2f})"
+        case EventType.ARCHIVED:
+            return f"미분류에 둠 (추측 {d.get('guess')}, 확신 {d.get('confidence', 0):.2f})"
+        case EventType.SKIPPED_SHORT:
+            return f"짧아서 DB에만 둠 (추측 {d.get('guess')}, 확신 {d.get('confidence', 0):.2f})"
+        case EventType.FILE_SAVED:
+            return f"파일 저장 {d.get('path')} ({d.get('bytes', 0):,} bytes)"
     return f"{event.type.value} {json.dumps(d, ensure_ascii=False)}"
 
 
@@ -313,19 +348,40 @@ def blocked() -> None:
 
 
 @app.command()
-def excluded() -> None:
+def excluded(
+    all_: Annotated[
+        bool,
+        typer.Option("--all", help="확신이 낮고 짧아서 DB에만 둔 것(skipped_short)도 함께"),
+    ] = False,
+) -> None:
     """가져오기에서 분류기가 제외한 자료 (DB에만 있음). 건지려면: alaseo route <id> <목적지>"""
     with _app() as alaseo:
-        items = alaseo.excluded()
+        items = alaseo.excluded(include_skipped=all_)
     if not items:
         typer.echo("제외된 자료가 없습니다.")
         return
     for item in items:
         conf = f" {item.confidence:.2f}" if item.confidence is not None else ""
-        typer.echo(
-            f"{item.id}  [{item.exclude_reason}{conf}]  {item.created_at:%Y-%m-%d}  {_one_line(item)}"
-        )
+        if item.status == Status.SKIPPED_SHORT:
+            guess = next((t for t in item.tags if t.startswith("추측:")), "추측:?")
+            label = f"짧음 {guess}"
+        else:
+            label = str(item.exclude_reason)
+        typer.echo(f"{item.id}  [{label}{conf}]  {item.created_at:%Y-%m-%d}  {_one_line(item)}")
     typer.echo(f"\n{len(items)}개. 건지려면: alaseo route <id 끝 4자리> <목적지>")
+
+
+@app.command()
+def archived() -> None:
+    """가져오기에서 확신이 낮아 '미분류' 폴더에 둔 자료. 옮기려면: alaseo route <id> <목적지>"""
+    with _app() as alaseo:
+        items = alaseo.archived()
+    if not items:
+        typer.echo("미분류 자료가 없습니다.")
+        return
+    for item in items:
+        typer.echo(_decision_line(item))
+    typer.echo(f"\n{len(items)}개. 옮기려면: alaseo route <id 끝 4자리> <목적지>")
 
 
 # ---- 가져오기 ----
@@ -414,6 +470,8 @@ def import_(
             counts[key] = counts.get(key, 0) + 1
             typer.echo(f"  {_decision_line(item)}")
 
+        stored, copied = alaseo.keep_import_file(source, file)
+        typer.echo(f"원본 파일: {stored}" + ("" if copied else " (이미 있음, 복사 안 함)"))
         alaseo.run_import(plan, source, on_item=progress)
         typer.echo("")
         typer.secho("결과: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())), bold=True)
@@ -574,3 +632,202 @@ def eval_classify(
     }
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     typer.echo(f"보고서: {path}")
+
+
+# ---- 계속 도는 입력 (텔레그램 봇 등) ----
+class _RedactTokens(logging.Filter):
+    """혹시 로그에 봇 토큰이 찍혀도 가린다.
+
+    텔레그램: 주소 안의 bot123456:ABC... → bot<숨김>. 디스코드: 점 두 개로 나뉜 세 덩어리 → <숨김>.
+    """
+
+    _TOKENS = (
+        (re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}"), "bot<숨김>"),
+        (re.compile(r"[A-Za-z0-9_-]{23,30}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}"), "<숨김>"),
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = message
+        for pattern, replacement in self._TOKENS:
+            redacted = pattern.sub(replacement, redacted)
+        if redacted != message:
+            record.msg, record.args = redacted, None
+        return True
+
+
+def _setup_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.addFilter(_RedactTokens())
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.INFO)
+    for name in ("httpx", "httpx2", "httpcore", "httpcore2"):  # 요청 주소(토큰 포함)를 남기지 않게
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+@app.command()
+def serve(
+    inputs: Annotated[
+        list[str] | None,
+        typer.Option("--input", help="돌릴 입력 (기본: 설정 serve.inputs). 여러 번 쓸 수 있다"),
+    ] = None,
+) -> None:
+    """계속 도는 입력(디스코드·텔레그램 봇 등)을 켠다. Ctrl+C 또는 SIGTERM으로 끈다."""
+    try:
+        config = load_config(_config_path())
+        if not config.vault_path.exists():
+            raise AlaseoError(
+                f"vault가 없습니다: {config.vault_path}\n먼저 `alaseo init`을 실행하세요."
+            )
+        names = inputs or config.serve.inputs
+        if not names:
+            raise AlaseoError(
+                "돌릴 입력이 없습니다. 설정에 `serve: {inputs: [discord]}` 또는"
+                " `serve: {inputs: [telegram]}`을 적으세요 (둘 다도 된다)."
+            )
+        registry = Registry.discover(config.local_plugin_dir)
+        ctx = make_context(config, registry)
+        plugins = {}
+        for name in names:
+            plugin = registry.create("inputs", name)
+            if not callable(getattr(plugin, "run", None)):
+                raise AlaseoError(f"입력 '{name}'은 계속 도는 입력(run)이 아닙니다.")
+            check = getattr(plugin, "unavailable_reason", None)
+            reason = check(ctx) if callable(check) else None
+            if reason:
+                raise AlaseoError(f"입력 '{name}'을 켤 수 없습니다: {reason}")
+            plugins[name] = plugin
+    except AlaseoError as exc:
+        _fail(str(exc))
+
+    _setup_logging()
+    log = logging.getLogger("alaseo.serve")
+    stop = threading.Event()
+
+    def on_signal(signum, _frame) -> None:
+        log.info("끄는 중 (%s)...", signal.Signals(signum).name)
+        stop.set()
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    def worker(name: str, plugin) -> None:
+        # SQLite 연결은 스레드마다 따로 만든다
+        alaseo = None
+        try:
+            alaseo = Alaseo(config, registry)
+            plugin.run(AlaseoHub(alaseo, name), alaseo.ctx, stop)
+        except Exception as exc:
+            log.error(
+                "입력 '%s'이 멈췄습니다: %s",
+                name,
+                exc if isinstance(exc, AlaseoError) else type(exc).__name__,
+            )
+        finally:
+            if alaseo is not None:
+                for warning in alaseo.warnings:
+                    log.warning(warning)
+                alaseo.close()
+
+    threads = [
+        threading.Thread(target=worker, args=(n, p), name=f"input-{n}", daemon=True)
+        for n, p in plugins.items()
+    ]
+    for thread in threads:
+        thread.start()
+    log.info("켬: %s (끄려면 Ctrl+C)", ", ".join(plugins))
+    while not stop.is_set() and any(t.is_alive() for t in threads):
+        stop.wait(1)
+    stop.set()
+    for thread in threads:
+        # 긴 폴링·연결 끊기 중이면 바로 안 끝날 수 있다. 조금만 기다리고 끈다
+        # (텔레그램은 어디까지 읽었는지가 이미 DB에 있다)
+        thread.join(timeout=10)
+    log.info("껐습니다.")
+
+
+# ---- 대화형 봇의 주인 연결 (텔레그램, 디스코드) ----
+_BOTS = {
+    "telegram": ("텔레그램", "봇에게 이렇게 보내세요:  /pair {code}"),
+    "discord": (
+        "디스코드",
+        "봇과의 DM(또는 설정한 채널)에서 슬래시 명령  /pair {code}\n"
+        "  (명령이 아직 안 보이면 DM에 글로  !pair {code})",
+    ),
+}
+
+
+def _bot_pair(name: str) -> None:
+    label, how = _BOTS[name]
+    with _app() as alaseo:
+        current = pairing.owner(alaseo.db, name)
+        code, expires = pairing.start_pairing(alaseo.db, name)
+    if current is not None:
+        typer.secho(
+            f"이미 주인(user id {current})이 있습니다. 새 코드로 연결하면 주인이 바뀝니다.",
+            fg=typer.colors.YELLOW,
+        )
+    typer.echo(f"코드: {code}  ({expires:%H:%M}까지, 한 번만 쓸 수 있음)")
+    typer.echo(how.format(code=code))
+    typer.echo(f"`alaseo serve`가 켜져 있어야 합니다. 가장 먼저 맞힌 {label} 계정이 주인이 됩니다.")
+
+
+def _bot_owner_lines(name: str, alaseo: Alaseo) -> None:
+    owner = pairing.owner(alaseo.db, name)
+    waiting = pairing.pending(alaseo.db, name)
+    typer.echo(f"주인: {f'user id {owner}' if owner else f'없음 (alaseo {name} pair)'}")
+    if waiting:
+        typer.echo(f"연결 코드 대기 중: {waiting:%H:%M}까지")
+
+
+def _bot_unpair(name: str) -> None:
+    with _app() as alaseo:
+        pairing.unpair(alaseo.db, name)
+    typer.echo("주인 연결을 끊었습니다.")
+
+
+@telegram_app.command("pair")
+def telegram_pair() -> None:
+    """주인 연결 코드를 만든다. 10분 안에 봇에게 `/pair 코드`를 보내면 그 계정이 주인이 된다."""
+    _bot_pair("telegram")
+
+
+@telegram_app.command("status")
+def telegram_status() -> None:
+    """주인 연결 상태와 어디까지 읽었는지 보여 준다."""
+    with _app() as alaseo:
+        _bot_owner_lines("telegram", alaseo)
+        offset = alaseo.db.get_state("telegram.offset")
+    typer.echo(f"다음에 읽을 update: {offset if offset is not None else '-'}")
+
+
+@telegram_app.command("unpair")
+def telegram_unpair() -> None:
+    """주인 연결을 끊는다. 다시 연결할 때까지 봇은 아무에게도 답하지 않는다."""
+    _bot_unpair("telegram")
+
+
+@discord_app.command("pair")
+def discord_pair() -> None:
+    """주인 연결 코드를 만든다. 10분 안에 봇에게 `/pair 코드`를 보내면 그 계정이 주인이 된다."""
+    _bot_pair("discord")
+
+
+@discord_app.command("status")
+def discord_status() -> None:
+    """주인 연결 상태, 받는 곳, 슬래시 명령 등록 여부를 보여 준다."""
+    with _app() as alaseo:
+        _bot_owner_lines("discord", alaseo)
+        synced = alaseo.db.get_state("discord.commands")
+        settings = alaseo.config.plugin_settings("discord")
+    channel = settings.get("channel_id")
+    typer.echo(f"받는 곳: 봇과의 DM{f' + 채널 {channel}' if channel else ''}")
+    typer.echo(f"슬래시 명령: {'등록함' if synced else '아직 (serve가 처음 연결할 때 등록)'}")
+
+
+@discord_app.command("unpair")
+def discord_unpair() -> None:
+    """주인 연결을 끊는다. 다시 연결할 때까지 봇은 아무에게도 답하지 않는다."""
+    _bot_unpair("discord")

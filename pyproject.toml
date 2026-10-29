@@ -19,6 +19,10 @@ alaseo = "alaseo.cli:app"
 # 그래서 core는 plugins 폴더를 직접 import하지 않고, 이름으로만 찾는다.
 [project.entry-points."alaseo.inputs"]
 kakaotalk = "alaseo.plugins.kakaotalk_input:KakaoTalkInput"
+# 텔레그램 봇 (계속 도는 입력, `alaseo serve`). HTTP 라이브러리는 선택 설치: uv sync --extra telegram
+telegram = "alaseo.plugins.telegram_input:TelegramInput"
+# 디스코드 봇 (계속 도는 입력, `alaseo serve`). 선택 설치: uv sync --extra discord
+discord = "alaseo.plugins.discord_input:DiscordInput"
 
 [project.entry-points."alaseo.extractors"]
 text = "alaseo.plugins.text_extractor:TextExtractor"
@@ -47,15 +51,25 @@ anthropic = [
 openai = [
     "openai>=3.40.0",
 ]
+# 텔레그램 봇 입력: Bot API를 직접 부른다 (봇 프레임워크 없음). anthropic SDK와 같은 HTTP 라이브러리
+telegram = [
+    "httpx2>=2.16.0",
+]
+# 디스코드 봇 입력: discord.py (MIT). 게이트웨이(밖으로 나가는 WebSocket)로 받는다
+discord = [
+    "discord-py>=2.7.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
-# 테스트가 두 공급자를 가짜 HTTP로 확인하려고 SDK도 개발용으로 설치한다
+# 테스트가 공급자·봇을 가짜 HTTP·가짜 객체로 확인하려고 SDK도 개발용으로 설치한다
 dev = [
     "anthropic>=2.3.0",
+    "discord-py>=2.7.1",
+    "httpx2>=2.16.0",
     "openai>=3.40.0",
     "pytest>=9.1.1",
     "ruff>=0.17.2",

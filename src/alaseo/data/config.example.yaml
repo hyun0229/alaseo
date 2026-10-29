@@ -9,19 +9,21 @@ db:
 
 # 목적지(폴더). LLM은 description을 읽고 고른다. 설명을 구체적으로 쓸수록 잘 고른다.
 # send_to: 이 목적지로 갈 때 실행할 목적지 플러그인들 (기본 [vault])
+# kinds: (선택) 이 목적지 안의 세부 종류. 있으면 분류기가 이 중에서 하나를 고르고(kind), 없으면 짧은 자유 태그를 붙인다.
 destinations:
   - name: 학원
     description: 학원·과외 등 가르치는 일 — 수업 준비, 강의 자료·예제 코드, 문제·과제, 학생·반 메모. 가르치기 위한 내용이면 여기.
   - name: 회사
-    description: 본업 회사 업무 — 회사 프로젝트, 회의, 업무용 기술 메모·자료. 내 업무를 위한 내용이면 여기.
+    description: 회사 업무 — 회사 프로젝트, 회의, 업무용 기술 메모·자료. 내 업무를 위한 내용이면 여기.
   - name: 취업
     description: 취업·이직 준비 — 면접 질문·복기·팁, 자기소개서, 지원할 회사 정보, 그리고 자소서·면접 소재가 될 내 과거 프로젝트와 경험(팀 프로젝트·대회 포함).
+    kinds: [면접복기, 면접팁, 자소서, 기업정보, 과거프로젝트, 메모조각]
   - name: 기술
-    description: 새로 알게 된 기술·도구·모델·라이브러리 이름, 써 보거나 찾아볼 키워드. 이름만 적힌 짧은 메모도 여기.
+    description: 남이 만든 기술·도구·모델·라이브러리 이름, 써 보거나 찾아볼 키워드. 이름만 적힌 짧은 메모도 여기. 내가 만들어 볼 것이면 아이디어.
   - name: 일정·할 일
     description: 날짜·시간이 있는 약속·마감, 그리고 해야 할 일 목록. 다른 주제여도 날짜나 할 일이 핵심이면 여기.
   - name: 아이디어
-    description: 아직 구상 단계의 생각 — "이런 거 어떨까?", 사업·프로젝트·글 구상. 주제가 수업이나 업무여도 아직 구상이면 여기.
+    description: 내가 만들어 보거나 해 볼 것의 구상 — "이런 거 어떨까?", "○○ 계산툴", "○○ 하는 앱", 사업·프로젝트·글 구상. 주제가 수업이나 업무여도 아직 구상이면 여기.
   - name: 일상
     description: 개인 생활 기록 — 일기, 여행, 쇼핑, 건강, 감정.
   - name: 정보
@@ -46,6 +48,19 @@ import:
   exclude_reasons: [지난학교자료, 무의미, 감정토로, 타인개인정보, 기타]
   concurrency: 4               # 동시에 보내는 판단 요청 수
   expected_output_tokens: 200  # 비용 미리보기에서 자료 하나당 예상 출력 토큰
+  # 판단할 때 같은 날 앞뒤 메시지를 이만큼씩 참고용으로 함께 보낸다 (판단 대상은 아님). 0이면 끔
+  context_messages: 3
+  # 글이 이 비율 이상 비슷한 더 최근 메시지가 있으면 옛것은 버린다 (고쳐 쓴 메모). 비우면 끔
+  near_duplicate_ratio: 0.9
+  near_duplicate_min_chars: 15   # 이보다 짧은 글은 비슷한 글 검사를 하지 않는다
+  # 확신이 낮은 지난 자료를 어떻게 할지
+  #   review:  inbox에 남겨 하나씩 묻는다
+  #   archive: 묻지 않는다. archive_min_chars 이상이면 vault의 '미분류' 폴더에(모델의 짐작은 '추측:<목적지>' 태그),
+  #            더 짧으면 DB에만 둔다(`alaseo excluded --all`). 언제든 `alaseo route`로 옮길 수 있다
+  low_confidence: review
+  archive_min_chars: 50
+  # 가져오기에서만 쓰는 자동 보내기 기준. 비우면 routing.min_confidence와 같다.
+  min_confidence:
 
 # 칸마다 쓸 플러그인. 목록이면 앞에서부터 설치된 것을 쓴다(예비 순서).
 plugins:
@@ -77,3 +92,23 @@ llm:
 
 routing:
   min_confidence: 0.7      # 이보다 확신이 낮으면 보내지 않고 inbox에 남겨 묻는다
+
+# `alaseo serve`가 계속 돌릴 입력 플러그인 (예: [discord], [telegram], 둘 다 [discord, telegram])
+serve:
+  inputs: []
+
+# 텔레그램 봇 입력 (`uv sync --extra telegram`). 봇 토큰은 SSH에서 `secret set telegram`으로 넣는다.
+# 주인 연결: `alaseo telegram pair`가 보여 주는 코드를 10분 안에 봇에게 `/pair 코드`로 보낸다.
+telegram:
+  key_name: telegram         # 키 이름. 위 llm.key_name처럼 실행 중에 그 이름의 키 파일을 읽는다
+  max_file_mb: 20            # 이보다 큰 파일은 받지 않는다 (Bot API 내려받기 한도 20MB)
+  poll_timeout: 30           # 긴 폴링 대기 시간(초)
+
+# 디스코드 봇 입력 (`uv sync --extra discord`). 봇 토큰은 SSH에서 `secret set discord`로 넣는다.
+# 개발자 포털 Bot 탭에서 MESSAGE CONTENT INTENT를 켜야 한다. 설정 순서는 README "디스코드 봇".
+# 주인 연결: `alaseo discord pair`가 보여 주는 코드를 10분 안에 봇에게 `/pair 코드`로 보낸다.
+discord:
+  key_name: discord          # 키 이름. 실행 중에 그 이름의 키 파일을 읽는다
+  # channel_id: 0            # DM 말고도 받을 비공개 채널 하나의 id (비우면 DM만)
+  max_file_mb: 10            # 이보다 큰 첨부 파일은 받지 않는다
+  delete_secret_messages: true  # 채널에서 비밀값이 보이면 그 메시지를 지워 본다 (DM은 못 지움)

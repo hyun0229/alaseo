@@ -5,7 +5,7 @@
 플러그인 칸(slot)은 여섯 가지이고, 각각 entry point 그룹이 있다.
 
     칸           entry point 그룹       하는 일
-    inputs       alaseo.inputs         자료가 들어오는 곳 (대화 내보내기 파일, 웹 업로드, 텔레그램 ...)
+    inputs       alaseo.inputs         자료가 들어오는 곳 (대화 내보내기 파일, 웹 업로드, 텔레그램, 디스코드 ...)
     extractors   alaseo.extractors     자료에서 글을 뽑는다 (텍스트, PDF, 사진 OCR ...)
     filters      alaseo.filters        LLM·vault 전에 위험한 자료를 막는다 (비밀값 ...)
     classifiers  alaseo.classifiers    어느 목적지로 보낼지 판단한다
@@ -16,17 +16,27 @@ Protocol은 "이런 속성과 메서드가 있으면 된다"는 뜻이다. 상�
 플러그인 클래스는 인자 없이 만들어질 수 있어야 하고, 필요한 것은 매번 ctx로 받는다.
 """
 
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from alaseo.core import secrets
+from alaseo.core.chat import ActionOutcome, ChatCore, ChatReply, Choices
 from alaseo.core.config import AppConfig, DestinationConfig
 from alaseo.core.errors import PluginNotFoundError
-from alaseo.core.models import Completion, Decision, FilterHit, ImportRecord, Item, Usage
+from alaseo.core.models import (
+    Completion,
+    Decision,
+    FilterHit,
+    ImportRecord,
+    Item,
+    Status,
+    Usage,
+)
 
-API_VERSION = "0.3"
+API_VERSION = "0.5"
 
 SLOTS: dict[str, str] = {
     "inputs": "alaseo.inputs",
@@ -65,16 +75,63 @@ class PluginContext:
         return self.load_plugin("providers", self.config.llm.provider)
 
 
+class Hub(Protocol):
+    """계속 도는 입력이 core에 일을 맡기는 창구 (core.hub.AlaseoHub가 구현한다).
+
+    입력은 이것만 쓴다. Alaseo나 DB를 직접 만지지 않는다.
+    """
+
+    @property
+    def destinations(self) -> list[DestinationConfig]: ...
+
+    def throw(self, text: str, *, hint: str | None = None) -> Item:
+        """던진다. 비밀값 검사 → 판단 → 보내기/확인 필요까지 core가 한다."""
+        ...
+
+    def save_file(
+        self, data: bytes, *, filename: str, kind: str, caption: str | None = None
+    ) -> Item:
+        """파일 원본을 vault의 files/에 그대로 저장한다 (상태 pending_extraction)."""
+        ...
+
+    def route(self, item_id: str, destination: str) -> Item:
+        """사람이 고른 곳으로 보낸다(이미 보낸 것도 옮긴다). 정답 라벨로 기록된다."""
+        ...
+
+    def get(self, item_id: str) -> Item | None: ...
+
+    def review_items(self) -> list[Item]:
+        """inbox와 확인 필요 자료."""
+        ...
+
+    def state_get(self, key: str, default: Any = None) -> Any: ...
+
+    def state_set(self, key: str, value: Any) -> None: ...
+
+    def owner_id(self) -> int | None:
+        """주인으로 연결된 계정 id. 아직 없으면 None (`alaseo <입력> pair`)."""
+        ...
+
+    def claim_pairing(self, code: str, user_id: int) -> bool: ...
+
+
 @runtime_checkable
 class Input(Protocol):
-    """자료가 계속 들어오는 곳 (웹 업로드, 텔레그램 ...). submit(text, kind, hint)를 불러 넣는다.
+    """자료가 계속 들어오는 곳 (텔레그램 봇, 웹 업로드 ...). `alaseo serve`가 돌린다.
 
-    아직 내장 구현은 없다. 파일을 한꺼번에 가져오는 입력은 아래 FileInput을 쓴다.
+    run은 stop이 켜질 때까지 돈다. 네트워크 오류로 멈추지 말고 쉬었다가 다시 시도한다.
+    hub는 run을 부른 스레드에서만 쓴다. 파일을 한꺼번에 가져오는 입력은 아래 FileInput을 쓴다.
+
+    대화형 봇(텔레그램, 디스코드 ...)은 ChatCore(hub, ...)를 만들어 쓰면 된다. 주인 연결, 답 글,
+    고를 거리(Choices), 버튼 확인, 파일 저장, /inbox를 공통으로 해 준다. 플러그인은 자기 플랫폼의
+    메시지·버튼·파일 모양으로 옮기기만 한다 (plugins/telegram_input.py, discord_input.py 참고).
+
+    선택: `unavailable_reason(ctx) -> str | None` (패키지·키가 없으면 그 이유).
     """
 
     name: str
 
-    def run(self, submit: Callable[..., Item], ctx: PluginContext) -> None: ...
+    def run(self, hub: Hub, ctx: PluginContext, stop: threading.Event) -> None: ...
 
 
 @runtime_checkable
@@ -178,6 +235,10 @@ class Destination(Protocol):
 __all__ = [
     "API_VERSION",
     "SLOTS",
+    "ActionOutcome",
+    "ChatCore",
+    "ChatReply",
+    "Choices",
     "Classifier",
     "Completion",
     "Decision",
@@ -188,10 +249,12 @@ __all__ = [
     "FileInput",
     "Filter",
     "FilterHit",
+    "Hub",
     "ImportRecord",
     "Input",
     "Item",
     "ModelProvider",
     "PluginContext",
+    "Status",
     "Usage",
 ]

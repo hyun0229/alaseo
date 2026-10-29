@@ -18,6 +18,11 @@ class Status(StrEnum):
     ROUTED = "routed"  # 목적지로 보냄
     BLOCKED = "blocked"  # 비밀값(API 키, 비밀번호 ...)이 보여서 막음. 글은 저장하지 않는다
     EXCLUDED = "excluded"  # 가져오기 때 분류기가 '제외'를 고름. DB에만 있고 vault에는 없다
+    # 가져오기에서 확신이 낮은 지난 자료 (설정 import.low_confidence: archive)
+    ARCHIVED = "archived"  # 긴 것: vault의 '미분류' 폴더에 둔다. 나중에 검색할 수 있다
+    SKIPPED_SHORT = "skipped_short"  # 짧은 것: DB에만 남긴다 (`alaseo excluded --all`)
+    # 파일(사진·PDF·음성 ...)을 받아 원본만 저장함. 글 뽑기(추출)는 다음 단계에서 한다
+    PENDING_EXTRACTION = "pending_extraction"
 
 
 def new_item_id(now: datetime) -> str:
@@ -26,6 +31,13 @@ def new_item_id(now: datetime) -> str:
     뒤의 4자리는 같은 초에 두 개가 들어와도 겹치지 않게 하는 임의 값이다.
     """
     return f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+
+
+class ItemContext(BaseModel):
+    """판단할 때만 참고로 보는 주변 글 (같은 날 앞뒤 메시지). 저장하지 않는다."""
+
+    before: list[str] = Field(default_factory=list)
+    after: list[str] = Field(default_factory=list)
 
 
 class Item(BaseModel):
@@ -40,6 +52,12 @@ class Item(BaseModel):
     destination: str | None = None
     tags: list[str] = Field(default_factory=list)
     summary: str | None = None
+    subkind: str | None = Field(
+        default=None, description="목적지 안의 세부 종류 (분류기가 고름. 예: 면접복기, 자소서)"
+    )
+    value: str | None = Field(
+        default=None, description="나중에 다시 찾고 싶을 값: 높음/보통/낮음 (분류기가 매김)"
+    )
     # 분류기의 마지막 판단. 확인 화면에서 "모델은 이렇게 생각했다"를 보여 주려고 남긴다.
     suggestion: str | None = Field(default=None, description="분류기가 고른 목적지")
     confidence: float | None = Field(default=None, description="그 판단의 확신(0~1)")
@@ -53,6 +71,8 @@ class Item(BaseModel):
         default_factory=list, description="막힌(blocked) 자료가 걸린 거르개 규칙 이름들"
     )
     updated_at: datetime | None = None
+    # 판단할 때만 쓰는 참고 글. DB·노트에 저장하지 않는다(exclude=True)
+    context: ItemContext | None = Field(default=None, exclude=True)
 
 
 class Usage(BaseModel):
@@ -92,6 +112,8 @@ class Decision(BaseModel):
     reason: str = ""
     tags: list[str] = Field(default_factory=list)
     summary: str | None = None
+    subkind: str | None = Field(default=None, description="목적지 안의 세부 종류 (kind)")
+    value: str | None = Field(default=None, description="다시 찾고 싶을 값: 높음/보통/낮음")
     runner_up: str | None = Field(default=None, description="두 번째 후보. 확인 화면에서 쓴다")
     exclude_reason: str | None = Field(
         default=None, description="destination이 '제외'일 때 그 이유 (가져오기에서만)"
@@ -115,6 +137,9 @@ class EventType(StrEnum):
     ERROR = "error"  # 판단 중 오류
     BLOCKED = "blocked"  # 비밀값이 보여 막음 (가린 미리보기와 규칙 이름만 남긴다)
     EXCLUDED = "excluded"  # 분류기가 '제외'를 고름 (가져오기에서만)
+    ARCHIVED = "archived"  # 확신이 낮은 지난 자료를 '미분류'에 둠 (가져오기에서만)
+    SKIPPED_SHORT = "skipped_short"  # 확신이 낮고 짧은 지난 자료를 DB에만 둠 (가져오기에서만)
+    FILE_SAVED = "file_saved"  # 파일 원본을 vault의 files/에 저장함
 
 
 class Event(BaseModel):

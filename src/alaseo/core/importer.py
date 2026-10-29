@@ -7,17 +7,25 @@ API를 부르기 전에, 돈이 들지 않는 규칙으로 먼저 거른다. 순
     3. 빈 메시지
     4. 설정 import.drop_patterns 정규식에 맞는 메시지
     5. 글이 똑같은 메시지 (가장 최근 것만 남긴다)
-    6. 이미 가져온 메시지 (source_keys에 열쇠가 있음)
-    7. (선택) 몇 분 안에 이어 보낸 메시지를 하나로 묶기 (--merge-within)
-    8. (선택) 표본(--sample, 해마다 고르게) 또는 앞에서부터 N개(--limit)
-    9. 비밀값 거르개 → 막힘(blocked). 판단하지 않는다
+    6. 글이 거의 같은 메시지 (설정 near_duplicate_ratio, 기본 90% 이상 비슷하면 가장 최근 것만)
+    7. 이미 가져온 메시지 (source_keys에 열쇠가 있음)
+    8. (선택) 몇 분 안에 이어 보낸 메시지를 하나로 묶기 (--merge-within)
+    9. (선택) 표본(--sample, 해마다 고르게) 또는 앞에서부터 N개(--limit)
+   10. 비밀값 거르개 → 막힘(blocked). 판단하지 않는다
+
+남은 메시지마다 같은 날 앞뒤 메시지 몇 개(설정 context_messages)를 참고 글(context)로 붙인다.
+짧은 메시지는 혼자서는 뜻을 알기 어렵기 때문이다. 참고 글은 5·6번까지 거른 메시지에서 고르고,
+비밀값이 보이는 메시지는 넣지 않는다. 참고 글은 판단할 때만 쓰고 저장하지 않는다.
 
 이 모듈은 계산만 한다. DB·vault에 쓰는 일은 pipeline이 한다. 그래서 --dry-run이 쉽다.
 """
 
+import difflib
 import hashlib
+import math
 import random
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -57,6 +65,9 @@ class Candidate:
     keys: list[str]
     messages: int = 1
     last_at: datetime | None = None  # 묶인 마지막 메시지 시간 (묶기 계산용)
+    # 같은 날 앞뒤 메시지 ("HH:MM 글"). 판단할 때 참고로만 보낸다
+    context_before: list[str] = field(default_factory=list)
+    context_after: list[str] = field(default_factory=list)
 
     @property
     def end(self) -> datetime:
@@ -93,11 +104,91 @@ def merge_bursts(candidates: list[Candidate], minutes: int) -> list[Candidate]:
             last.keys = last.keys + cand.keys
             last.messages += cand.messages
             last.last_at = cand.created_at
+            last.context_after = list(cand.context_after)  # 뒤 참고 글은 마지막 메시지 것
         else:
             merged.append(
-                Candidate(cand.created_at, cand.text, list(cand.keys), cand.messages, cand.last_at)
+                Candidate(
+                    cand.created_at,
+                    cand.text,
+                    list(cand.keys),
+                    cand.messages,
+                    cand.last_at,
+                    list(cand.context_before),
+                    list(cand.context_after),
+                )
             )
     return merged
+
+
+def _normalize(text: str) -> str:
+    return " ".join(text.split())
+
+
+def near_duplicates(texts: list[str], ratio: float, min_chars: int) -> set[int]:
+    """시간순 글 목록에서 "더 나중 글과 ratio 이상 비슷한" 글의 번호들 (버릴 것).
+
+    비교는 difflib의 비슷한 정도(0~1)로 한다. 모든 쌍을 비교하면 느리므로 길이로 먼저 거른다:
+    두 글의 비슷한 정도는 2·짧은 길이/(두 길이의 합)을 넘을 수 없어서, 길이 차이가 크면 볼 필요가 없다.
+    """
+    norms = [_normalize(t) for t in texts]
+    idx = sorted(
+        (i for i, t in enumerate(norms) if len(t) >= min_chars), key=lambda i: len(norms[i])
+    )
+    lengths = [len(norms[i]) for i in idx]
+    bound = ratio / (2 - ratio)  # 짧은 길이 / 긴 길이가 이보다 작으면 ratio에 닿을 수 없다
+    drop: set[int] = set()
+    for i in idx:
+        n = len(norms[i])
+        lo = bisect_left(lengths, math.ceil(n * bound))
+        hi = bisect_right(lengths, math.floor(n / bound))
+        # SequenceMatcher는 두 번째 글(b)을 미리 분석해 두므로 고정된 쪽을 b에 둔다
+        matcher = difflib.SequenceMatcher(None, b=norms[i], autojunk=False)
+        for k in range(lo, hi):
+            j = idx[k]
+            if j <= i:  # 더 나중(시간순으로 뒤) 글과만 비교한다
+                continue
+            matcher.set_seq1(norms[j])
+            if (
+                matcher.real_quick_ratio() >= ratio
+                and matcher.quick_ratio() >= ratio
+                and matcher.ratio() >= ratio
+            ):
+                drop.add(i)
+                break
+    return drop
+
+
+CONTEXT_CHARS = 200  # 참고 글 하나의 최대 글자 수
+
+
+def neighbour_context(
+    records: list[ImportRecord], n: int, screen: Callable[[str], list[FilterHit]]
+) -> list[tuple[list[str], list[str]]]:
+    """메시지마다 같은 날 앞뒤 n개씩의 참고 글. 비밀값이 보이는 메시지는 건너뛴다."""
+    if n <= 0:
+        return [([], []) for _ in records]
+    safe: dict[int, bool] = {}
+
+    def ok(i: int) -> bool:
+        if i not in safe:
+            safe[i] = not screen(records[i].text)
+        return safe[i]
+
+    def line(i: int) -> str:
+        text = _normalize(records[i].text)
+        if len(text) > CONTEXT_CHARS:
+            text = text[: CONTEXT_CHARS - 1] + "…"
+        return f"{records[i].created_at:%H:%M} {text}"
+
+    out = []
+    for i, rec in enumerate(records):
+        day = rec.created_at.date()
+        before = [j for j in range(i - 1, -1, -1) if records[j].created_at.date() == day]
+        after = [j for j in range(i + 1, len(records)) if records[j].created_at.date() == day]
+        before = [j for j in before[: n * 3] if ok(j)][:n]
+        after = [j for j in after[: n * 3] if ok(j)][:n]
+        out.append(([line(j) for j in reversed(before)], [line(j) for j in after]))
+    return out
 
 
 def stratified_sample(candidates: list[Candidate], n: int, seed: int) -> list[Candidate]:
@@ -186,10 +277,24 @@ def plan_import(
             seen.add(norm)
             latest.append(r)
     current = step("같은 글 중복 (최신만 남김)", list(reversed(latest)))
-    current = [(r, source_key(r)) for r in current]
-    current = step("이미 가져온 메시지", [(r, k) for r, k in current if k not in known_keys])
+    settings = config.import_
+    if settings.near_duplicate_ratio is not None:
+        drop = near_duplicates(
+            [r.text for r in current],
+            settings.near_duplicate_ratio,
+            settings.near_duplicate_min_chars,
+        )
+        label = f"비슷한 글 중복 ({settings.near_duplicate_ratio:.0%} 이상, 최신만 남김)"
+        current = step(label, [r for i, r in enumerate(current) if i not in drop])
+    # 참고 글(앞뒤 메시지)은 여기까지 거른 메시지에서 고른다 (이미 가져온 메시지도 참고는 된다)
+    contexts = neighbour_context(current, settings.context_messages, screen)
+    current = [(r, source_key(r), ctx) for r, ctx in zip(current, contexts, strict=True)]
+    current = step("이미 가져온 메시지", [(r, k, c) for r, k, c in current if k not in known_keys])
 
-    cands = [Candidate(r.created_at, r.text.strip(), [k]) for r, k in current]
+    cands = [
+        Candidate(r.created_at, r.text.strip(), [k], context_before=b, context_after=a)
+        for r, k, (b, a) in current
+    ]
     plan.merge_preview = {m: len(cands) - len(merge_bursts(cands, m)) for m in (1, 2)}
     if merge_within:
         current = cands

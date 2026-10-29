@@ -10,6 +10,7 @@ import os
 import re
 from importlib import resources
 from pathlib import Path
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -18,11 +19,17 @@ from alaseo.core.errors import ConfigError
 
 DEFAULT_CONFIG_PATH = Path("~/.config/alaseo/config.yaml")
 
+# 가져오기에서 확신이 낮은 지난 자료를 모아 두는 내장 폴더 (설정 import.low_confidence: archive)
+ARCHIVE = "미분류"
+
 # vault 안에서 alaseo가 따로 쓰는 폴더. 목적지 이름으로 쓸 수 없다.
-RESERVED_DIR_NAMES = {"inbox", "files", "trash", ".alaseo", ".git"}
+RESERVED_DIR_NAMES = {"inbox", "files", "trash", ".alaseo", ".git", ARCHIVE}
 
 # 가져오기(import) 때 분류기가 고를 수 있는 "버리기" 선택지. 목적지 이름으로 쓸 수 없다.
 EXCLUDE = "제외"
+
+# 분류기가 매기는 "나중에 다시 찾고 싶을까?" 값
+VALUES = ["높음", "보통", "낮음"]
 
 
 class DestinationConfig(BaseModel):
@@ -34,6 +41,19 @@ class DestinationConfig(BaseModel):
         default_factory=lambda: ["vault"],
         description="이 목적지로 갈 때 실행할 목적지 플러그인들. 모두 차례로 실행한다",
     )
+    kinds: list[str] | None = Field(
+        default=None,
+        description="이 목적지 안의 세부 종류(kind) 목록. 있으면 분류기는 이 중에서만 고른다. "
+        "없으면 자유 태그",
+    )
+
+    @field_validator("kinds")
+    @classmethod
+    def _clean_kinds(cls, kinds: list[str] | None) -> list[str] | None:
+        if kinds is None:
+            return None
+        cleaned = list(dict.fromkeys(k.strip() for k in kinds if k and k.strip()))
+        return cleaned or None
 
     @field_validator("name")
     @classmethod
@@ -158,6 +178,38 @@ class ImportConfig(BaseModel):
     expected_output_tokens: int = Field(
         default=200, gt=0, description="비용 미리보기에서 자료 하나당 예상하는 출력 토큰 수"
     )
+    context_messages: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="판단할 때 같은 날 앞뒤 메시지를 이만큼씩 참고용(CONTEXT)으로 함께 보낸다. 0이면 끔",
+    )
+    near_duplicate_ratio: float | None = Field(
+        default=0.9,
+        gt=0.0,
+        le=1.0,
+        description="글이 이 비율 이상 비슷한 더 최근 메시지가 있으면 옛것을 버린다. 비우면 끔",
+    )
+    near_duplicate_min_chars: int = Field(
+        default=15,
+        ge=1,
+        description="이보다 짧은 메시지는 '비슷한 글' 검사를 하지 않는다 (짧은 글은 한 글자 차이도 뜻이 다름)",
+    )
+    low_confidence: Literal["review", "archive"] = Field(
+        default="review",
+        description="확신이 낮은 지난 자료: review = inbox에 남겨 묻기, "
+        "archive = 긴 것은 '미분류' 폴더로, 짧은 것은 DB에만 (skipped_short)",
+    )
+    archive_min_chars: int = Field(
+        default=50, ge=0, description="low_confidence: archive일 때 '미분류'로 보낼 최소 글자 수"
+    )
+    min_confidence: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="가져오기에서만 쓰는 자동 보내기 기준. 비우면 routing.min_confidence. "
+        "지난 자료는 짧고 맥락이 없어 확신이 낮게 나오기 쉬워서 따로 낮출 수 있게 둔다",
+    )
 
     @field_validator("drop_patterns")
     @classmethod
@@ -180,7 +232,26 @@ class ImportConfig(BaseModel):
         return reasons
 
 
+class ServeConfig(BaseModel):
+    """`alaseo serve`가 계속 돌릴 입력 플러그인들 (텔레그램 봇 등)."""
+
+    inputs: list[str] = Field(default_factory=list)
+
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def _one_or_many(cls, value: object) -> object:
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else value
+
+
 class AppConfig(BaseModel):
+    """설정 전체.
+
+    여기 없는 맨 위 칸(예: `telegram:`)은 그 이름의 플러그인 설정으로 보고 그대로 둔다.
+    플러그인이 `config.plugin_settings("telegram")`으로 꺼내 자기 모델로 검사한다.
+    """
+
     vault: Path = Path("~/alaseo-vault")
     db: Path | None = Field(default=None, description="비우면 <vault>/.alaseo/alaseo.db")
     destinations: list[DestinationConfig]
@@ -193,8 +264,18 @@ class AppConfig(BaseModel):
     )
     # "import"는 Python 예약어라 속성 이름은 import_로, YAML에서는 import:로 쓴다
     import_: ImportConfig = Field(default_factory=ImportConfig, alias="import")
+    serve: ServeConfig = Field(default_factory=ServeConfig)
 
-    model_config = {"populate_by_name": True}
+    model_config = {"populate_by_name": True, "extra": "allow"}
+
+    def plugin_settings(self, name: str) -> dict[str, Any]:
+        """맨 위 `<name>:` 칸 (플러그인 설정). 없거나 비었으면 빈 dict."""
+        value = (self.model_extra or {}).get(name)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ConfigError(f"설정 '{name}:'은(는) 항목 묶음(dict)이어야 합니다")
+        return value
 
     @field_validator("glossary", mode="before")
     @classmethod

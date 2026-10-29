@@ -39,6 +39,7 @@ def _rules(text: str) -> set[str]:
         ("와이파이 비번 12345678", "labeled_secret"),
         ("서버 비밀번호는 abcd1234!", "labeled_secret"),
         ("client_secret: 9f8e7d6c5b4a3", "labeled_secret"),
+        ("pwd=Qwer1234!", "labeled_secret"),  # 주소 밖의 pwd= 는 여전히 막는다
         ("https://api.example.com/v1?token=AbC123dEf456GhI789", "labeled_secret"),
         ("DB postgres://admin:s3cretpw@db.example.com:5432/app", "connection_string"),
         ("Zx8Qp2Lm9Rt4Vb7Nc1Kd6Hf3Gj5Ws0YaTe", "high_entropy"),
@@ -87,6 +88,9 @@ def test_secrets_are_found(text: str, rule: str):
         "1011",
         "2025-01-02",
         "정말요?! 3번",
+        # 회의 초대 링크의 pwd= 는 통과 (사용자 결정)
+        "회의 https://us02web.zoom.us/j/81234567890?pwd=Q2xVbW5aT0RyN3hKUmZ0dz09 오후 3시",
+        "https://zoom.us/j/123456789?pwd=abc123XYZ",
     ],
 )
 def test_normal_memos_pass(text: str):

@@ -13,6 +13,7 @@
 플러그인은 registry에서 이름으로 꺼낸다. 이 파일은 alaseo.plugins를 import하지 않는다.
 """
 
+import shutil
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from alaseo.core import vault
-from alaseo.core.config import EXCLUDE, AppConfig
+from alaseo.core.config import ARCHIVE, EXCLUDE, AppConfig
 from alaseo.core.db import Database
 from alaseo.core.errors import AlaseoError
 from alaseo.core.importer import (
@@ -36,6 +37,7 @@ from alaseo.core.models import (
     FilterHit,
     ImportRecord,
     Item,
+    ItemContext,
     Status,
     new_item_id,
 )
@@ -108,6 +110,8 @@ def decision_record(decision: Decision, config: AppConfig) -> dict[str, Any]:
         "confidence": decision.confidence,
         "runner_up": decision.runner_up,
         "summary": decision.summary,
+        "subkind": decision.subkind,
+        "value": decision.value,
         "tags": decision.tags,
         "reason": decision.reason,
     }
@@ -247,8 +251,11 @@ class Alaseo:
         item = self.db.get(item_id)
         if item.status == Status.ROUTED:
             raise AlaseoError(f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다.")
-        if item.status in (Status.BLOCKED, Status.EXCLUDED):
-            raise AlaseoError(f"{item.id}는 {item.status.value} 상태라 다시 판단하지 않습니다.")
+        if item.status not in (Status.INBOX, Status.NEEDS_REVIEW):
+            raise AlaseoError(
+                f"{item.id}는 {item.status.value} 상태라 다시 판단하지 않습니다. "
+                "직접 보내려면: alaseo route <id> <목적지>"
+            )
         return self._classify(item)
 
     def classify_inbox(self) -> list[Item]:
@@ -272,9 +279,18 @@ class Alaseo:
             return exc
 
     def _apply(
-        self, item: Item, outcome: Decision | AlaseoError | None, exclude: ExcludeOption | None
+        self,
+        item: Item,
+        outcome: Decision | AlaseoError | None,
+        exclude: ExcludeOption | None,
+        low_confidence: str = "review",
+        min_confidence: float | None = None,
     ) -> Item:
-        """판단 결과를 반영한다: 자동으로 보냄 / 제외 / 확인 필요 / 판단 보류 / 오류."""
+        """판단 결과를 반영한다: 자동으로 보냄 / 제외 / 확인 필요 / 판단 보류 / 오류.
+
+        low_confidence="archive"(가져오기에서만): 확신이 낮으면 묻지 않고, 긴 자료는 '미분류' 폴더로,
+        짧은 자료는 DB에만(skipped_short) 둔다. 지난 자료 수백 개를 하나하나 묻지 않으려는 것이다.
+        """
         classifier = self.classifier
         if isinstance(outcome, AlaseoError):
             # 네트워크·키·API 오류 등. 자료는 inbox에 남기고 기록만 한다.
@@ -292,11 +308,15 @@ class Alaseo:
         record = {"classifier": classifier.name} | decision_record(decision, self.config)
         self._record(item.id, EventType.CLASSIFIED, record)
 
-        problem = self._why_not_route(decision, exclude)
+        problem = self._why_not_route(decision, exclude, min_confidence)
         if problem is None and decision.destination == EXCLUDE:
             return self._exclude(item, decision)
         if problem is None:
             return self.route(item.id, decision.destination, decision=decision)
+        if problem == "low_confidence" and low_confidence == "archive":
+            if len((item.text or item.raw_text).strip()) >= self.config.import_.archive_min_chars:
+                return self._archive(item, decision, exclude)
+            return self._skip_short(item, decision, exclude)
 
         # 확신이 낮거나 설정에 없는 목적지를 말함 → 보내지 않고 사용자에게 묻는다.
         # 모델의 제안(suggestion, runner_up)은 남겨 두어 확인할 때 참고한다.
@@ -308,7 +328,10 @@ class Alaseo:
         self._record(
             item.id,
             EventType.NEEDS_REVIEW,
-            {"why": problem, "min_confidence": self.config.routing.min_confidence},
+            {
+                "why": problem,
+                "min_confidence": min_confidence or self.config.routing.min_confidence,
+            },
         )
         self._commit(f"alaseo: {item.id} 확인 필요")
         return item
@@ -344,8 +367,55 @@ class Alaseo:
         )
         return excluded
 
+    def _guess_tag(self, decision: Decision) -> str:
+        guess = decision.destination
+        if decision.destination == EXCLUDE and decision.exclude_reason:
+            guess = f"{EXCLUDE}({decision.exclude_reason})"
+        return f"추측:{guess}"
+
+    def _archive(self, item: Item, decision: Decision, exclude: ExcludeOption | None) -> Item:
+        """확신이 낮은 긴 지난 자료 → vault의 '미분류' 폴더. 모델의 첫 짐작은 '추측:<목적지>' 태그로."""
+        fields = self._decision_fields(decision, exclude)
+        fields["tags"] = [*fields["tags"], self._guess_tag(decision)]
+        archived = item.model_copy(
+            update=fields | {"status": Status.ARCHIVED, "updated_at": _now()}
+        )
+        archived.note_path = vault.write_note(self.config, archived, ARCHIVE)
+        if item.note_path and item.note_path != archived.note_path:
+            vault.remove_note(self.config, item.note_path)
+        self.db.save(archived)
+        self._record(
+            item.id,
+            EventType.ARCHIVED,
+            {"guess": decision.destination, "confidence": decision.confidence},
+        )
+        self._commit(f"alaseo: {item.id} → {ARCHIVE}")
+        return archived
+
+    def _skip_short(self, item: Item, decision: Decision, exclude: ExcludeOption | None) -> Item:
+        """확신이 낮은 짧은 지난 자료 → DB에만 둔다 (vault 노트 없음)."""
+        fields = self._decision_fields(decision, exclude)
+        fields["tags"] = [*fields["tags"], self._guess_tag(decision)]
+        skipped = item.model_copy(
+            update=fields | {"status": Status.SKIPPED_SHORT, "updated_at": _now()}
+        )
+        if item.note_path:
+            vault.remove_note(self.config, item.note_path)
+            skipped.note_path = None
+            self._commit(f"alaseo: {item.id} 짧아서 DB에만")
+        self.db.save(skipped)
+        self._record(
+            item.id,
+            EventType.SKIPPED_SHORT,
+            {"guess": decision.destination, "confidence": decision.confidence},
+        )
+        return skipped
+
     def _why_not_route(
-        self, decision: Decision, exclude: ExcludeOption | None = None
+        self,
+        decision: Decision,
+        exclude: ExcludeOption | None = None,
+        min_confidence: float | None = None,
     ) -> str | None:
         """자동으로 보내면 안 되는 이유. 보내도 되면 None.
 
@@ -356,7 +426,9 @@ class Alaseo:
         allowed_exclude = exclude is not None and decision.destination == EXCLUDE
         if self.config.destination(decision.destination) is None and not allowed_exclude:
             return "unknown_destination"
-        if decision.confidence < self.config.routing.min_confidence:
+        if min_confidence is None:
+            min_confidence = self.config.routing.min_confidence
+        if decision.confidence < min_confidence:
             return "low_confidence"
         return None
 
@@ -372,6 +444,8 @@ class Alaseo:
         return {
             "tags": decision.tags,
             "summary": decision.summary,
+            "subkind": decision.subkind,
+            "value": decision.value,
             "suggestion": suggestion,
             "exclude_reason": decision.exclude_reason,
             "confidence": decision.confidence,
@@ -382,9 +456,17 @@ class Alaseo:
 
     # ---- 목적지로 보내기 ----
     def route(
-        self, item_id: str, destination_name: str, *, decision: Decision | None = None
+        self,
+        item_id: str,
+        destination_name: str,
+        *,
+        decision: Decision | None = None,
+        move: bool = False,
     ) -> Item:
-        """목적지로 보낸다. decision이 없으면 사람이 직접 보낸 것으로 기록한다(정답 라벨)."""
+        """목적지로 보낸다. decision이 없으면 사람이 직접 보낸 것으로 기록한다(정답 라벨).
+
+        move=True면 이미 보낸 자료도 다른 목적지로 옮긴다 (텔레그램의 [다른 곳으로] 버튼).
+        """
         destination = self.config.destination(destination_name)
         if destination is None:
             names = ", ".join(d.name for d in self.config.destinations)
@@ -393,7 +475,9 @@ class Alaseo:
             )
 
         item = self.db.get(item_id)
-        if item.status == Status.ROUTED:
+        if item.status == Status.ROUTED and item.destination == destination.name and move:
+            return item  # 이미 거기 있다
+        if item.status == Status.ROUTED and not move:
             raise AlaseoError(f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다.")
         if item.status == Status.BLOCKED:
             raise AlaseoError(
@@ -410,6 +494,11 @@ class Alaseo:
             updates["exclude_reason"] = None  # 제외에서 건져 냄
         if decision is not None:
             updates |= self._decision_fields(decision)
+        else:
+            # 사람이 고름: '추측:…' 태그는 더 필요 없다. 다른 곳으로 보냈으면 모델의 세부 종류도 지운다
+            updates["tags"] = [t for t in item.tags if not t.startswith("추측:")]
+            if item.suggestion != destination.name:
+                updates["subkind"] = None
         routed = item.model_copy(update=updates)
 
         # 목적지 플러그인을 모두 실행한다. 하나라도 실패하면 DB는 그대로(inbox에 남음).
@@ -439,6 +528,7 @@ class Alaseo:
                 {
                     "destination": destination.name,
                     "previous_status": item.status.value,
+                    "previous_destination": item.destination,
                     "suggestion": item.suggestion,
                     "runner_up": item.runner_up,
                     "confidence": item.confidence,
@@ -486,6 +576,24 @@ class Alaseo:
         )
         return estimate_tokens(system) + SCHEMA_OVERHEAD_TOKENS, estimate_tokens(user)
 
+    def keep_import_file(self, source: str, path: Path) -> tuple[str, bool]:
+        """가져온 내보내기 파일 원본을 <vault>/files/imports/에 그대로 복사하고 sha256을 남긴다.
+
+        (vault 안 상대 경로, 새로 복사했는지). 같은 sha256이 이미 있으면 복사하지 않는다.
+        files/는 git에 넣지 않는다.
+        """
+        digest = vault.sha256_file(path)
+        known = self.db.import_file(digest)
+        if known is not None:
+            return known["path"], False
+        folder = self.config.vault_path / vault.FILES_DIR / "imports"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{digest[:12]}-{vault.safe_filename(path.name, 'export')}"
+        shutil.copyfile(path, target)
+        relative = target.relative_to(self.config.vault_path).as_posix()
+        self.db.add_import_file(digest, source, path.name, relative, _now())
+        return relative, True
+
     def run_import(
         self,
         plan: ImportPlan,
@@ -499,6 +607,7 @@ class Alaseo:
         중간에 멈추면 아직 판단하지 않은 메시지는 기록되지 않으므로, 다시 가져오면 이어서 한다.
         """
         exclude = self.exclude_option()
+        policy = self.config.import_.low_confidence
         results: list[Item] = []
         self._defer_commit = True
         try:
@@ -527,7 +636,13 @@ class Alaseo:
                         EventType.THROWN,
                         {"source": source, "kind": "text", "messages": cand.messages},
                     )
-                    done = self._apply(item, future.result(), exclude)
+                    done = self._apply(
+                        item,
+                        future.result(),
+                        exclude,
+                        policy,
+                        min_confidence=self.config.import_.min_confidence,
+                    )
                     results.append(done)
                     if on_item:
                         on_item(done)
@@ -548,6 +663,47 @@ class Alaseo:
             raw_text=cand.text,
         )
         item.text = self._extractor_for("text").extract(item, self.ctx)
+        if cand.context_before or cand.context_after:
+            item.context = ItemContext(before=cand.context_before, after=cand.context_after)
+        return item
+
+    # ---- 파일 받기 (사진·문서·음성) ----
+    def save_file(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        source: str,
+        kind: str,
+        caption: str | None = None,
+    ) -> Item:
+        """파일 원본을 <vault>/files/<source>/에 그대로 저장하고 '추출 대기' 자료를 만든다.
+
+        글 뽑기(사진 OCR, PDF 글자 ...)는 다음 단계에서 한다. 설명(caption)은 힌트로 둔다.
+        파일 이름과 설명도 비밀값 검사를 한다. 걸리면 파일을 저장하지 않고 막는다.
+        """
+        now = _now()
+        item = Item(
+            id=new_item_id(now),
+            created_at=now,
+            source=source,
+            kind=kind,
+            hint=(caption or "").strip() or None,
+        )
+        checked = "\n".join(t for t in (filename, item.hint or "") if t)
+        hits = self.screen(checked)
+        if hits:
+            self._record(item.id, EventType.THROWN, {"source": source, "kind": kind})
+            return self._block(item, checked, hits)
+        item.original_path = vault.store_original(
+            self.config, data, source, f"{item.id}-{vault.safe_filename(filename)}"
+        )
+        item.status = Status.PENDING_EXTRACTION
+        self.db.save(item)
+        self._record(item.id, EventType.THROWN, {"source": source, "kind": kind, "hint": item.hint})
+        self._record(
+            item.id, EventType.FILE_SAVED, {"path": item.original_path, "bytes": len(data)}
+        )
         return item
 
     # ---- 조회 ----
@@ -557,8 +713,16 @@ class Alaseo:
     def blocked(self) -> list[Item]:
         return self.db.list_by_status(Status.BLOCKED)
 
-    def excluded(self) -> list[Item]:
+    def excluded(self, *, include_skipped: bool = False) -> list[Item]:
+        if include_skipped:
+            return self.db.list_by_status(Status.EXCLUDED, Status.SKIPPED_SHORT)
         return self.db.list_by_status(Status.EXCLUDED)
+
+    def archived(self) -> list[Item]:
+        return self.db.list_by_status(Status.ARCHIVED)
+
+    def pending_files(self) -> list[Item]:
+        return self.db.list_by_status(Status.PENDING_EXTRACTION)
 
     def get(self, item_id: str) -> Item:
         return self.db.get(item_id)

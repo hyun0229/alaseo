@@ -141,3 +141,44 @@ def test_migration_upgrades_version_1_database(tmp_path: Path):
     assert item.suggestion is None and item.confidence is None
     assert db.events("x") == []
     db.close()
+
+
+def test_kind_and_value_are_stored_and_shown(alaseo: Alaseo, fake_llm, cli):
+    fake_llm.answer |= {"destination": "취업", "kind": "면접복기", "value": "높음"}
+    item = alaseo.throw("1차 면접 복기: 질문 5개와 내 답")
+    assert (item.subkind, item.value) == ("면접복기", "높음")
+    stored = alaseo.get(item.id)
+    assert (stored.subkind, stored.value) == ("면접복기", "높음")
+    meta = _frontmatter(alaseo.config.vault_path / item.note_path)
+    assert meta["subkind"] == "면접복기" and meta["value"] == "높음"
+    classified = alaseo.history(item.id)[1].data
+    assert classified["subkind"] == "면접복기" and classified["value"] == "높음"
+    assert classified["prompt_version"] == "6"
+
+    shown = cli("show", item.id).output
+    assert "세부 종류: 면접복기" in shown and "가치: 높음" in shown
+    assert "취업 0.93 · 면접복기 · 높음" in shown
+
+
+def test_migration_from_version_3_adds_kind_value_and_state(tmp_path: Path):
+    from alaseo.core.db import MIGRATIONS
+
+    path = tmp_path / "v3.db"
+    conn = sqlite3.connect(path)
+    for number, sql in enumerate(MIGRATIONS[:3], start=1):
+        conn.executescript(f"BEGIN; {sql}; PRAGMA user_version = {number}; COMMIT;")
+    conn.execute(
+        "INSERT INTO items (id, created_at, source, kind, status) "
+        "VALUES ('y', '2026-10-01T00:00:00+09:00', 'cli', 'text', 'routed')"
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    item = db.get("y")
+    assert item.subkind is None and item.value is None
+    db.set_state("telegram.offset", 42)
+    assert db.get_state("telegram.offset") == 42 and db.get_state("없음", "기본") == "기본"
+    db.set_state("telegram.offset", None)
+    assert db.get_state("telegram.offset") is None
+    db.close()

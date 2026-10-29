@@ -11,6 +11,7 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from alaseo.core.errors import ItemNotFoundError
 from alaseo.core.models import Event, EventType, Item, Status
@@ -67,12 +68,31 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX source_keys_item ON source_keys(item_id);
     """,
+    # 4: 분류기의 세부 종류(subkind)·가치(value), 작은 상태 저장소(state), 가져온 원본 파일 기록
+    #    state: 입력 플러그인이 다시 켜져도 이어 가도록 남기는 값 (텔레그램 update offset, 주인 id ...)
+    #    import_files: 가져오기에 쓴 내보내기 파일의 sha256. 원본은 <vault>/files/imports/에 그대로 둔다
+    """
+    ALTER TABLE items ADD COLUMN subkind TEXT;
+    ALTER TABLE items ADD COLUMN value   TEXT;
+    CREATE TABLE state (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL  -- JSON
+    );
+    CREATE TABLE import_files (
+        sha256       TEXT PRIMARY KEY,
+        source       TEXT NOT NULL,
+        name         TEXT NOT NULL,  -- 원래 파일 이름
+        path         TEXT NOT NULL,  -- vault 안 상대 경로
+        imported_at  TEXT NOT NULL
+    );
+    """,
 ]
 
 _COLUMNS = [
     "id", "created_at", "updated_at", "source", "kind", "raw_text", "text", "hint",
     "status", "destination", "tags", "summary", "original_path", "note_path",
     "suggestion", "confidence", "runner_up", "exclude_reason", "blocked_rules",
+    "subkind", "value",
 ]  # fmt: skip
 
 
@@ -139,6 +159,41 @@ class Database:
             [s.value for s in statuses],
         ).fetchall()
         return [_from_row(r) for r in rows]
+
+    def exists(self, item_id: str) -> bool:
+        """정확한 id가 있는지만 본다 (텔레그램 버튼처럼 밖에서 온 id를 확인할 때)."""
+        row = self.conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone()
+        return row is not None
+
+    # ---- state (작은 상태 저장소) ----
+    def get_state(self, key: str, default: Any = None) -> Any:
+        row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return default if row is None else json.loads(row[0])
+
+    def set_state(self, key: str, value: Any) -> None:
+        """value가 None이면 지운다."""
+        with self.conn:
+            if value is None:
+                self.conn.execute("DELETE FROM state WHERE key = ?", (key,))
+            else:
+                self.conn.execute(
+                    "INSERT INTO state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, json.dumps(value, ensure_ascii=False)),
+                )
+
+    # ---- import_files (가져온 원본 파일) ----
+    def import_file(self, sha256: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM import_files WHERE sha256 = ?", (sha256,)).fetchone()
+        return dict(row) if row else None
+
+    def add_import_file(self, sha256: str, source: str, name: str, path: str, at: datetime) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO import_files (sha256, source, name, path, imported_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (sha256, source, name, path, at.isoformat()),
+            )
 
     # ---- source_keys (가져온 메시지의 열쇠) ----
     def add_source_keys(self, item_id: str, source: str, keys: list[str]) -> None:

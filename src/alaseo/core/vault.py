@@ -5,7 +5,9 @@ vault 구조:
       .alaseo/alaseo.db   SQLite (git 제외)
       inbox/              아직 목적지가 정해지지 않은 노트
       <목적지>/            목적지마다 폴더 하나 (설정의 destinations)
+      미분류/              가져오기에서 확신이 낮았던 긴 지난 자료 (import.low_confidence: archive)
       files/              원본 사진·PDF (git 제외, 고치거나 지우지 않음)
+        imports/          가져오기에 쓴 내보내기 파일 원본
       trash/              지울 때는 여기로 옮긴다
       .gitignore
 
@@ -13,13 +15,15 @@ vault 구조:
 원격(remote)은 두지 않는다. 개인 자료가 밖으로 나가지 않게.
 """
 
+import hashlib
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import yaml
 
-from alaseo.core.config import AppConfig
+from alaseo.core.config import ARCHIVE, AppConfig
 from alaseo.core.errors import AlaseoError
 from alaseo.core.models import Item
 
@@ -43,7 +47,9 @@ def init_vault(config: AppConfig) -> list[str]:
     """vault 폴더들과 git 저장소를 만든다. 이미 있으면 빠진 것만 채운다. 한 일을 돌려준다."""
     vault = config.vault_path
     done: list[str] = []
-    dirs = [INBOX_DIR, FILES_DIR, TRASH_DIR, ".alaseo", *(d.name for d in config.destinations)]
+    dirs = [
+        INBOX_DIR, FILES_DIR, TRASH_DIR, ".alaseo", ARCHIVE, *(d.name for d in config.destinations)
+    ]  # fmt: skip
     for name in dirs:
         path = vault / name
         if not path.exists():
@@ -104,6 +110,8 @@ def render_note(item: Item) -> str:
         "hint": item.hint,
         "status": item.status.value,
         "destination": item.destination,
+        "subkind": item.subkind,  # 목적지 안의 세부 종류 (분류기가 고름)
+        "value": item.value,  # 다시 찾고 싶을 값: 높음/보통/낮음
         "tags": item.tags,
         "summary": item.summary,
         "suggestion": item.suggestion,  # 분류기가 고른 목적지 (확인 필요일 때 참고)
@@ -122,7 +130,12 @@ def note_filename(item: Item) -> str:
 
 def write_inbox_note(config: AppConfig, item: Item) -> str:
     """inbox/에 노트를 쓰고 vault 안 상대 경로를 돌려준다."""
-    relative = f"{INBOX_DIR}/{note_filename(item)}"
+    return write_note(config, item, INBOX_DIR)
+
+
+def write_note(config: AppConfig, item: Item, folder: str) -> str:
+    """<folder>/<id>.md 에 노트를 쓰고 vault 안 상대 경로를 돌려준다."""
+    relative = f"{folder}/{note_filename(item)}"
     path = config.vault_path / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_note(item), encoding="utf-8")
@@ -133,3 +146,40 @@ def remove_note(config: AppConfig, relative: str | None) -> None:
     """옮긴 뒤 예전 위치의 노트를 지운다. 기록은 git에 남는다."""
     if relative:
         (config.vault_path / relative).unlink(missing_ok=True)
+
+
+# ---- 원본 파일 (files/) ----
+_UNSAFE = re.compile(r"[^\w.\-가-힣]+")
+
+
+def safe_filename(name: str, fallback: str = "file") -> str:
+    """경로를 벗어나거나 이상한 글자가 든 파일 이름을 안전하게 바꾼다. 확장자는 지킨다."""
+    name = Path(name.replace("\\", "/")).name.strip()
+    name = _UNSAFE.sub("_", name).strip("._")
+    return (name or fallback)[:120]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def store_original(config: AppConfig, data: bytes, subdir: str, filename: str) -> str:
+    """원본 파일을 files/<subdir>/에 그대로 저장하고 vault 안 상대 경로를 돌려준다.
+
+    이미 같은 이름이 있으면 덮어쓰지 않고 이름 앞에 번호를 붙인다(원본은 고치거나 지우지 않는다).
+    """
+    folder = config.vault_path / FILES_DIR / subdir
+    folder.mkdir(parents=True, exist_ok=True)
+    name = safe_filename(filename)
+    target = folder / name
+    n = 1
+    while target.exists():
+        target = folder / f"{n}-{name}"
+        n += 1
+    with target.open("xb") as f:
+        f.write(data)
+    return target.relative_to(config.vault_path).as_posix()
