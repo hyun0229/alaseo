@@ -2,7 +2,22 @@
 
 아무거나 던지면 **알아서** 정리해서 알맞은 곳으로 보내고, 어디서든 꺼내 쓰는 개인 "두 번째 뇌".
 
-지금은 **2단계**다: 텍스트를 던지면 LLM이 목적지와 세부 종류·가치를 골라 보내고, 확신이 낮으면 inbox에 남겨 묻는다. 카카오톡 대화 내보내기 같은 지난 자료도 한꺼번에 가져올 수 있고, API 키·비밀번호 같은 비밀값은 LLM에 보내기 전에 막는다. 폰에서는 **디스코드 봇**(또는 텔레그램 봇)으로 던질 수 있다. 검색, 웹 화면, MCP는 다음 단계에서 붙는다.
+> **Preview (0.x)**: 만든 사람이 매일 쓰면서 고치고 있다. 설정 형식과 플러그인 규격은 바뀔 수 있다.
+
+텍스트를 던지면 LLM이 미리 정한 목적지 중 하나와 세부 종류·가치를 골라 보내고, 확신이 낮으면 inbox에 남겨 묻는다. 카카오톡 대화 내보내기 같은 지난 자료도 한꺼번에 가져올 수 있고, API 키·비밀번호 같은 비밀값은 LLM에 보내기 전에 막는다. 폰에서는 **텔레그램 봇**(또는 디스코드 봇)으로 던진다.
+
+### 지금 어디까지
+
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | 뼈대, 설정, `alaseo throw` | ✅ |
+| 2 | LLM 분류, 처리 기록, `alaseo eval` | ✅ |
+| 3 | 비밀값 거르개, 용어집, 카카오톡 가져오기, 세부 종류·가치 | ✅ |
+| 4 | 텔레그램·디스코드 봇 | ✅ |
+| 5 | 실사용 시작, 백업 | 진행 중 |
+| 6 | 색인 + 하이브리드 검색(BM25 + 벡터) + 재순위 | 예정 |
+| 7 | MCP 서버 | 예정 |
+| 8 | PDF·사진 글 추출 (지금은 원본만 저장) | 예정 |
 
 ## 써 보기
 
@@ -27,12 +42,25 @@ uv run alaseo excluded                  # 가져오기에서 '제외'된 것들 
 uv run alaseo excluded --all            # + 확신이 낮고 짧아서 DB에만 둔 것들
 uv run alaseo archived                  # 가져오기에서 확신이 낮아 '미분류' 폴더에 둔 것들
 
-# 디스코드 봇 (아래 "디스코드 봇" 참고. 텔레그램도 같은 모양: alaseo telegram ...)
+# 텔레그램 봇 (아래 "텔레그램 봇" 참고. 디스코드도 같은 모양: alaseo discord ...)
 uv run alaseo serve                     # 봇 켜기 (Ctrl+C로 끔)
-uv run alaseo discord pair              # 다른 터미널에서: 주인 연결 코드
+uv run alaseo telegram pair             # 다른 터미널에서: 주인 연결 코드
 ```
 
-API 키는 SSH에서 `secret set anthropic`으로 넣는다. 키나 SDK가 없으면 경고를 보여 주고 판단 없이 inbox에 남긴다(설정 `classifier: [llm, noop]`의 예비 순서).
+### API 키 넣기
+
+alaseo는 키를 `~/.config/secrets/<이름>` 파일에서 실행 중에 읽는다. 설정에는 키 **이름**만 쓴다(`key_name: anthropic`).
+
+1. [Claude Console](https://console.anthropic.com/)의 API Keys에서 키를 만든다. 알아보기 쉬운 이름을 붙이고, Limits에서 월 사용 한도를 걸어 두면 안심이다.
+2. 키를 파일에 넣는다. 채팅·메모·설정 파일·셸 기록에 남기지 않는다.
+   ```bash
+   mkdir -p ~/.config/secrets && chmod 700 ~/.config/secrets
+   (umask 077; read -rs -p "키 붙여 넣기: " k && printf '%s' "$k" > ~/.config/secrets/anthropic); echo
+   ```
+   비밀값 관리 도구가 같은 위치에 파일을 쓴다면 그것을 써도 된다. 이 문서에 나오는 `secret set <이름>`은 이렇게 `<이름>` 파일을 만든다는 뜻이다.
+3. `uv run alaseo throw "테스트"`로 확인한다. 키가 틀렸거나 만료되면 401 오류가 나온다. 그때는 새 키를 만들어 같은 파일에 덮어쓴다.
+
+키나 SDK가 없으면 경고를 보여 주고 판단 없이 inbox에 남긴다(설정 `classifier: [llm, noop]`의 예비 순서).
 
 다른 설정으로 해 보려면 `--config 경로` 또는 `ALASEO_CONFIG=경로`. 예: `uv run alaseo --config /tmp/a/config.yaml init --vault /tmp/a/vault`
 
@@ -368,6 +396,10 @@ uv run ruff format
 ```
 
 테스트는 임시 폴더만 쓴다. 진짜 `~/.config`나 `~/alaseo-vault`를 건드리지 않는다. LLM과 텔레그램 Bot API는 가짜 공급자와 가짜 HTTP(httpx2.MockTransport)로, 디스코드는 가짜 메시지·상호작용 객체로 확인하고, 네트워크나 진짜 키를 쓰지 않는다.
+
+## 만든 방법
+
+설계와 판단 기준은 사람이 정하고, 코드는 [Claude Code](https://claude.com/claude-code)와 함께 작성했다. 모든 변경은 테스트와 평가(`alaseo eval`)로 확인한다.
 
 ## 라이선스
 

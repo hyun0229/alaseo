@@ -1,6 +1,6 @@
 [project]
 name = "alaseo"
-version = "0.0.1"
+version = "0.1.0"
 description = "알아서: 아무거나 던지면 알아서 정리해 알맞은 곳으로 보내고, 어디서든 꺼내 쓰는 개인 두 번째 뇌"
 readme = "README.md"
 license = "MIT"
