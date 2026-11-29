@@ -74,10 +74,6 @@ API 키 넣는 법과 전체 명령은 [시작하기](docs/getting-started.md)�
 | [플러그인 만들기](docs/plugins.md) | 로컬 파일·패키지로 칸 채우기 |
 | [개발](docs/development.md) | 테스트, 린트 |
 
-## 만든 방법
-
-설계와 판단 기준은 사람이 정하고, 코드는 [Claude Code](https://claude.com/claude-code)와 함께 작성했다. 모든 변경은 테스트와 평가(`alaseo eval`)로 확인한다.
-
 ## 라이선스
 
 MIT
