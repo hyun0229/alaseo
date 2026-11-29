@@ -105,7 +105,7 @@ telegram:
   poll_timeout: 30           # 긴 폴링 대기 시간(초)
 
 # 디스코드 봇 입력 (`uv sync --extra discord`). 봇 토큰은 SSH에서 `secret set discord`로 넣는다.
-# 개발자 포털 Bot 탭에서 MESSAGE CONTENT INTENT를 켜야 한다. 설정 순서는 README "디스코드 봇".
+# 개발자 포털 Bot 탭에서 MESSAGE CONTENT INTENT를 켜야 한다. 설정 순서는 docs/bots.md "디스코드 봇".
 # 주인 연결: `alaseo discord pair`가 보여 주는 코드를 10분 안에 봇에게 `/pair 코드`로 보낸다.
 discord:
   key_name: discord          # 키 이름. 실행 중에 그 이름의 키 파일을 읽는다
