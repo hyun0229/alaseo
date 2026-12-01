@@ -325,10 +325,13 @@ def _event_text(event: Event) -> str:
 def route(
     item_id: Annotated[str, typer.Argument(help="자료 id (끝 4자리만 써도 됨)")],
     destination: Annotated[str, typer.Argument(help="목적지 이름 (설정의 destinations)")],
+    move: Annotated[
+        bool, typer.Option("--move", help="이미 보낸 자료를 다른 목적지로 옮긴다")
+    ] = False,
 ) -> None:
     """자료를 직접 목적지로 보낸다. 제외(excluded)된 자료를 건져 낼 때도 쓴다."""
     with _app() as alaseo:
-        item = alaseo.route(item_id, destination)
+        item = alaseo.route(item_id, destination, move=move)
     typer.echo(f"{item.id} → {item.destination}  ({item.note_path})")
 
 

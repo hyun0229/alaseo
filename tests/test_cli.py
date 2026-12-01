@@ -44,6 +44,13 @@ def test_throw_inbox_show_route(cli):
     assert "→ 학원" in routed.output
     assert item_id not in cli("inbox").output
 
+    again = cli("route", item_id, "회사")  # 이미 보낸 것은 --move 없이 옮기지 않는다
+    assert again.exit_code == 1 and "--move" in again.output
+    moved = cli("route", item_id, "회사", "--move")
+    assert moved.exit_code == 0, moved.output
+    assert "→ 회사" in moved.output
+    assert "목적지: 회사" in cli("show", item_id).output
+
 
 def test_errors_are_messages_not_tracebacks(cli):
     cli("init")

@@ -478,7 +478,10 @@ class Alaseo:
         if item.status == Status.ROUTED and item.destination == destination.name and move:
             return item  # 이미 거기 있다
         if item.status == Status.ROUTED and not move:
-            raise AlaseoError(f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다.")
+            raise AlaseoError(
+                f"{item.id}는 이미 '{item.destination}'(으)로 보냈습니다. "
+                f"옮기려면: alaseo route {item.id} {destination.name} --move"
+            )
         if item.status == Status.BLOCKED:
             raise AlaseoError(
                 f"{item.id}는 비밀값이 보여 막힌 자료라 글이 저장돼 있지 않습니다. "
