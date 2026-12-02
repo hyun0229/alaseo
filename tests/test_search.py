@@ -1,0 +1,107 @@
+"""검색: 토크나이저, BM25 검색기, core의 색인 맞추기, CLI."""
+
+import pytest
+
+from alaseo.core.models import Status
+from alaseo.core.pipeline import Alaseo
+from alaseo.plugins import bm25_retriever as bm25
+
+FAKE_KEY = "sk-ant-api03-Ab12Cd34Ef56Gh78Ij90KlMnOp"  # 비밀값 거르개가 막는 모양 (진짜 키 아님)
+
+
+def test_bigram_tokenizer():
+    assert bm25.tokenize_bigram("누리테크에 지원") == ["누리", "리테", "테크", "크에", "지원"]
+    assert bm25.tokenize_bigram("롤 ABC면접") == ["롤", "abc", "면접"]
+
+
+def test_kiwi_tokenizer_drops_particles():
+    pytest.importorskip("kiwipiepy")
+    tokens = bm25.tokenize_kiwi("누리테크에 지원했고 ABC 면접을 봤다")
+    assert {"누리테크", "abc", "면접"} <= set(tokens)
+    assert "에" not in tokens and "을" not in tokens
+
+
+def test_match_query_quotes_and_dedupes():
+    # 사용자가 쓴 따옴표·연산자가 FTS5 문법으로 읽히지 않게 감싼다
+    assert bm25.match_query(["면접", "면접", 'a"b', "OR"]) == '"면접" OR "a""b" OR "OR"'
+
+
+@pytest.fixture
+def searchable(alaseo: Alaseo, fake_llm) -> Alaseo:
+    """토크나이저는 bigram(설치할 것 없음), 자료마다 다른 요약·태그를 돌려주는 가짜 LLM."""
+    alaseo.config.model_extra["bm25"] = {"tokenizer": "bigram"}
+    answers = {
+        "누리테크": ("누리테크 면접 준비 메모", ["누리테크", "NURITECH", "면접"]),
+        "롤드컵": ("오늘 밤 롤드컵 약속", ["롤드컵", "리그 오브 레전드"]),
+        "재귀": ("재귀 함수 설명 팁", ["재귀", "수업"]),
+    }
+
+    def answer_for(user: str) -> dict | None:
+        for key, (summary, tags) in answers.items():
+            if key in user:
+                return {**fake_llm.answer, "summary": summary, "tags": tags}
+        return None
+
+    fake_llm.answer_for = answer_for
+    return alaseo
+
+
+def test_search_ranks_and_syncs_only_changes(searchable: Alaseo):
+    semes = searchable.throw("누리테크 1차 면접 질문 정리")
+    lol = searchable.throw("오늘 밤 롤드컵 같이 보기")
+    recursion = searchable.throw("재귀 함수는 팩토리얼로 먼저 보여 주기")
+
+    results = searchable.search("누리테크 면접")
+    assert results[0].item.id == semes.id and results[0].rank == 1
+    assert results[0].score > 0
+    # 글에는 없고 분류기가 풀어 쓴 태그에만 있는 말로도 찾는다
+    assert [r.item.id for r in searchable.search("리그 오브 레전드")] == [lol.id]
+    assert searchable.search("   ") == []
+    # 목적지 이름으로도 찾는다 (가짜 LLM은 모두 '일정·할 일'로 보낸다)
+    assert len(searchable.search("일정")) == 3
+
+    assert searchable.sync_index() == (0, 0)  # 이미 맞춰져 있다
+    searchable.route(recursion.id, "학원", move=True)
+    assert searchable.sync_index() == (1, 0)  # 옮긴 것만 다시 넣는다
+
+
+def test_excluded_hidden_and_blocked_never_indexed(searchable: Alaseo):
+    item = searchable.throw("누리테크 지원 동기 초안")
+    item.status = Status.EXCLUDED
+    searchable.db.save(item)
+    assert searchable.search("누리테크") == []
+    assert [r.item.id for r in searchable.search("누리테크", include_excluded=True)] == [item.id]
+
+    blocked = searchable.throw(f"누리테크 포털 키 {FAKE_KEY}")
+    assert blocked.status == Status.BLOCKED
+    found = {r.item.id for r in searchable.search("누리테크 포털", include_excluded=True)}
+    assert blocked.id not in found
+
+
+def test_deleted_index_or_new_tokenizer_reindexes_everything(searchable: Alaseo):
+    searchable.throw("누리테크 1차 면접 질문 정리")
+    searchable.throw("재귀 함수는 팩토리얼로 먼저 보여 주기")
+    assert searchable.sync_index() == (2, 0)
+
+    searchable.ctx.index_path("bm25").unlink()  # 색인 파일을 지워도
+    assert searchable.sync_index() == (2, 0)  # 다음에 전부 다시 만든다
+    assert searchable.search("누리테크")
+    assert searchable.rebuild_index() == 2
+
+    pytest.importorskip("kiwipiepy")
+    searchable.config.model_extra["bm25"] = {"tokenizer": "kiwi"}
+    assert searchable.sync_index() == (2, 0)  # 토크나이저가 바뀌면 전부 다시
+    assert searchable.search("누리테크에")[0].item.text.startswith(
+        "누리테크"
+    )  # 조사가 붙어도 찾는다
+
+
+def test_cli_search_and_index(cli):
+    cli("init")
+    cli("throw", "누리테크 1차 면접 질문 정리")  # 키가 없어 판단 없이 inbox에 남는다
+    found = cli("search", "누리테크")
+    assert found.exit_code == 0, found.output
+    assert " 1. " in found.output and "[inbox]" in found.output
+    assert "찾지 못했습니다" in cli("search", "블록체인").output
+    assert "색인 맞춤: 0개 넣음" in cli("index").output
+    assert "다시 만들었습니다: 1개" in cli("index", "--rebuild").output

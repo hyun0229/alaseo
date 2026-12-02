@@ -370,7 +370,8 @@ def test_commands_inbox_find_help(alaseo: Alaseo, bot: TelegramBot, tg, fake_llm
     assert texts[0] == "확인할 자료 2개"
     assert texts[1].startswith("확인 필요") and texts[2].startswith("확인 필요")
     assert all(_buttons(m) for m in tg.sent()[2:4])  # 자료마다 버튼
-    assert texts[3] == texts[4] == "검색은 다음 단계에서 붙습니다."
+    assert texts[3] == "찾지 못했습니다. 다른 낱말로 해 보세요."  # "/찾기 면접"
+    assert texts[4].startswith("찾을 말을 같이 보내세요")  # "/find"만
     assert "/inbox" in texts[5] and texts[6].startswith("모르는 명령")
 
 

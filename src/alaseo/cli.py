@@ -387,6 +387,54 @@ def archived() -> None:
     typer.echo(f"\n{len(items)}개. 옮기려면: alaseo route <id 끝 4자리> <목적지>")
 
 
+# ---- 검색 ----
+STATUS_LABELS = {
+    Status.ARCHIVED: "미분류",
+    Status.SKIPPED_SHORT: "짧은 메모",
+    Status.EXCLUDED: "제외",
+    Status.INBOX: "inbox",
+    Status.NEEDS_REVIEW: "확인 필요",
+}
+
+
+@app.command()
+def search(
+    query: Annotated[str, typer.Argument(help='찾을 말 (예: "누리테크 면접")')],
+    k: Annotated[int, typer.Option("-k", "--top", min=1, max=100, help="몇 개까지")] = 10,
+    all_: Annotated[bool, typer.Option("--all", help="'제외'된 자료도 포함한다")] = False,
+) -> None:
+    """질문으로 자료를 찾는다 (설정의 검색기, 기본 BM25). 짧은 메모·미분류도 찾는다."""
+    with _app() as alaseo:
+        results = alaseo.search(query, k, include_excluded=all_)
+    if not results:
+        typer.echo("찾지 못했습니다. 다른 낱말로 해 보세요.")
+        return
+    for r in results:
+        item = r.item
+        where = item.destination or STATUS_LABELS.get(item.status, item.status.value)
+        summary = item.summary or _one_line(item)
+        typer.echo(
+            f"{r.rank:>2}. {r.score:6.2f}  {item.id}  {item.created_at:%Y-%m-%d}  [{where}]  {summary}"
+        )
+    typer.echo("\n자세히: alaseo show <id 끝 4자리>")
+
+
+@app.command()
+def index(
+    rebuild: Annotated[
+        bool, typer.Option("--rebuild", help="색인을 지우고 처음부터 다시 만든다")
+    ] = False,
+) -> None:
+    """검색 색인을 DB와 맞춘다. 검색할 때 저절로 하므로 보통은 안 해도 된다."""
+    with _app() as alaseo:
+        if rebuild:
+            added = alaseo.rebuild_index()
+            typer.echo(f"색인을 다시 만들었습니다: {added}개 ({alaseo.retriever.name})")
+        else:
+            added, removed = alaseo.sync_index()
+            typer.echo(f"색인 맞춤: {added}개 넣음, {removed}개 뺌 ({alaseo.retriever.name})")
+
+
 # ---- 가져오기 ----
 def _print_plan(plan: importer.ImportPlan, merge_within: int | None) -> None:
     typer.secho("미리보기 (아직 API를 부르지 않았습니다)", bold=True)
@@ -501,6 +549,7 @@ def plugins() -> None:
         "providers": [config.llm.provider],
         "filters": config.plugins.filter,
         "destinations": sorted({p for d in config.destinations for p in d.send_to}),
+        "retrievers": config.plugins.retriever,
     }
     for slot in SLOTS:
         typer.secho(f"[{slot}]", bold=True)

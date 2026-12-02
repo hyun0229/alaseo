@@ -72,6 +72,8 @@ plugins:
   # 거르개: LLM에 보내거나 vault에 쓰기 전에 모든 자료를 검사한다. 예비 순서가 아니라 모두 실행한다.
   # secrets: API 키·비밀번호·계좌번호 등이 보이면 막는다(blocked). 글은 저장하지 않는다(`alaseo blocked`).
   filter: [secrets]
+  # 검색기: bm25 (SQLite FTS5). `alaseo search`, 봇의 /찾기
+  retriever: [bm25]
 
 # 판단에 쓸 모델. provider로 공급자 플러그인을 고른다: anthropic, openai-compat
 llm:
@@ -96,6 +98,10 @@ routing:
 # `alaseo serve`가 계속 돌릴 입력 플러그인 (예: [discord], [telegram], 둘 다 [discord, telegram])
 serve:
   inputs: []
+
+# BM25 검색 (docs/search.md). 한국어 형태소 분석기 Kiwi는 선택 설치: uv sync --extra ko
+bm25:
+  tokenizer: auto            # auto(Kiwi가 있으면 kiwi), kiwi, bigram(두 글자씩, 설치 불필요)
 
 # 텔레그램 봇 입력 (`uv sync --extra telegram`). 봇 토큰은 SSH에서 `secret set telegram`으로 넣는다.
 # 주인 연결: `alaseo telegram pair`가 보여 주는 코드를 10분 안에 봇에게 `/pair 코드`로 보낸다.

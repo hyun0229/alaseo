@@ -15,6 +15,7 @@ uv run alaseo classify a3f9             # 다시 판단하기
 uv run alaseo classify --inbox          # inbox에 있는 것 모두 다시 판단하기 (개수만큼 비용)
 uv run alaseo plugins                   # 찾은 플러그인과 고른 플러그인
 uv run alaseo blocked                   # 비밀값이 보여 막힌 것들 (가린 미리보기만)
+uv run alaseo search "누리테크 면접"        # 찾기 ([검색](search.md) 참고, 한국어 형태소: uv sync --extra ko)
 
 # 지난 자료 한꺼번에 가져오기 ([가져오기](import.md) 참고)
 uv run alaseo import kakaotalk 대화.txt --dry-run       # 미리보기만: 규칙별 개수, 예상 토큰·비용

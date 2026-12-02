@@ -86,6 +86,17 @@ MIGRATIONS: list[str] = [
         imported_at  TEXT NOT NULL
     );
     """,
+    # 5: 검색 색인에 무엇을 넣었는지 (검색기마다, 자료마다 지문 하나)
+    #    지문(sig)은 색인에 들어가는 내용(글, 요약, 태그, 상태 ...)의 해시다. DB와 비교해서
+    #    바뀐 자료만 다시 색인한다. 색인 파일 자체는 검색기 플러그인이 따로 가진다.
+    """
+    CREATE TABLE index_state (
+        retriever  TEXT NOT NULL,
+        item_id    TEXT NOT NULL,
+        sig        TEXT NOT NULL,
+        PRIMARY KEY (retriever, item_id)
+    );
+    """,
 ]
 
 _COLUMNS = [
@@ -164,6 +175,27 @@ class Database:
         """정확한 id가 있는지만 본다 (텔레그램 버튼처럼 밖에서 온 id를 확인할 때)."""
         row = self.conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone()
         return row is not None
+
+    # ---- index_state (검색 색인에 넣은 지문) ----
+    def index_signatures(self, retriever: str) -> dict[str, str]:
+        rows = self.conn.execute(
+            "SELECT item_id, sig FROM index_state WHERE retriever = ?", (retriever,)
+        )
+        return {r[0]: r[1] for r in rows}
+
+    def set_index_signatures(
+        self, retriever: str, upserts: dict[str, str], removed: list[str]
+    ) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO index_state (retriever, item_id, sig) VALUES (?, ?, ?) "
+                "ON CONFLICT(retriever, item_id) DO UPDATE SET sig = excluded.sig",
+                [(retriever, item_id, sig) for item_id, sig in upserts.items()],
+            )
+            self.conn.executemany(
+                "DELETE FROM index_state WHERE retriever = ? AND item_id = ?",
+                [(retriever, item_id) for item_id in removed],
+            )
 
     # ---- state (작은 상태 저장소) ----
     def get_state(self, key: str, default: Any = None) -> Any:

@@ -4,7 +4,7 @@
 
 **던지면 알아서 정리하는 개인 "두 번째 뇌"**
 
-메모를 분류 없이 던지면 LLM이 알맞은 곳에 보관하고, 나중에 출처와 함께 꺼내 쓴다.
+메모를 분류 없이 던지면 LLM이 알맞은 곳에 보관하고, 나중에 검색해서 꺼내 쓴다.
 
 ![status](https://img.shields.io/badge/status-preview%200.x-orange)
 ![python](https://img.shields.io/badge/python-3.12-blue)
@@ -37,7 +37,8 @@ flowchart LR
 - **모르면 묻는다**: 확신이 낮으면 보내지 않고 inbox에 남긴다. 사람이 고친 결과는 평가용 정답으로 쌓인다.
 - **비밀값은 미리 막는다**: API 키·비밀번호 같은 알려진 패턴은 LLM에 보내기 전에 걸러 낸다.
 - **원본은 그대로**: 자료마다 전문 마크다운 + 요약·태그. vault는 로컬 git으로 변경 기록을 남긴다.
-- **플러그인으로 확장**: 입력, 분류기, 모델 공급자(Claude, OpenAI 호환), 목적지를 바꿔 끼운다.
+- **한국어 검색**: SQLite FTS5 + BM25에 형태소 분석(Kiwi)을 붙였다. 짧은 메모까지 찾는다.
+- **플러그인으로 확장**: 입력, 분류기, 모델 공급자(Claude, OpenAI 호환), 목적지, 검색기를 바꿔 끼운다.
 
 ## 지금 어디까지
 
@@ -46,7 +47,7 @@ flowchart LR
 | 1–3 | 분류, 처리 기록, 평가(`alaseo eval`), 비밀값 거르개, 카카오톡 가져오기 | ✅ |
 | 4 | 텔레그램·디스코드 봇 | ✅ |
 | 5 | 실사용 시작, 백업 | 🔶 진행 중 |
-| 6 | 하이브리드 검색 (BM25 + 벡터) + 재순위 | 예정 |
+| 6 | 검색: BM25(한국어 형태소) ✅ → 벡터 → 하이브리드 → 재순위 | 🔶 진행 중 |
 | 7 | MCP 서버 | 예정 |
 | 8 | PDF·사진 글 추출 (지금은 원본만 저장) | 예정 |
 
@@ -57,6 +58,7 @@ uv sync --extra anthropic
 uv run alaseo init                        # 설정 파일과 vault 만들기
 uv run alaseo throw "오늘 밤 롤드컵 약속"   # → 일정·할 일 (확신 0.85)
 uv run alaseo inbox                       # 확인이 필요한 것들
+uv run alaseo search "롤드컵"              # 찾기 (봇에서는 /찾기 롤드컵)
 ```
 
 API 키 넣는 법과 전체 명령은 [시작하기](docs/getting-started.md)에 있다.
@@ -67,6 +69,7 @@ API 키 넣는 법과 전체 명령은 [시작하기](docs/getting-started.md)�
 |---|---|
 | [시작하기](docs/getting-started.md) | 설치, API 키, 전체 명령 |
 | [분류와 평가](docs/classification.md) | 분류 방식, 모델 바꾸기, 정확도 재기 |
+| [검색](docs/search.md) | BM25, 한국어 토크나이저, 색인 |
 | [텔레그램·디스코드 봇](docs/bots.md) | 봇 만들기, 주인 연결, systemd 서비스 |
 | [가져오기](docs/import.md) | 카카오톡 대화 등 지난 자료 한꺼번에 넣기 |
 | [비밀값과 보안](docs/security.md) | 거르개가 찾는 것, 플러그인 주의 |

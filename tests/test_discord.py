@@ -384,7 +384,7 @@ def test_slash_commands(alaseo: Alaseo, fake_llm):
 
     find = FakeInteraction(OWNER)
     run(bot.slash(find, CMD_FIND, "면접"))
-    assert find.log[-1][1]["content"] == chat.FIND_LATER
+    assert find.log[-1][1]["content"] == chat.FIND_NONE
     helped = FakeInteraction(OWNER)
     run(bot.slash(helped, CMD_HELP))
     assert helped.log[-1][1]["content"] == HELP
@@ -420,7 +420,7 @@ def test_text_commands_in_dm(alaseo: Alaseo):
             await bot.on_message(FakeMessage(OWNER, text, channel=ch))
 
     run(scenario())
-    assert ch.texts() == [chat.NO_ITEMS, chat.FIND_LATER, HELP, chat.NO_ITEMS]
+    assert ch.texts() == [chat.NO_ITEMS, chat.FIND_NONE, HELP, chat.NO_ITEMS]
     assert alaseo.inbox() == []  # 명령은 던지지 않는다
 
 

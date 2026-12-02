@@ -2,7 +2,7 @@
 
 입력 플러그인은 core 안쪽(Alaseo, DB)을 직접 만지지 않고 이 창구의 메서드만 쓴다.
 그래서 플러그인이 할 수 있는 일이 정해져 있다: 던지기, 파일 저장, 직접 보내기, 확인 필요 목록,
-자기 이름의 상태 값(update offset 등), 주인 연결.
+검색, 자기 이름의 상태 값(update offset 등), 주인 연결.
 
 이 객체는 만든 스레드에서만 쓴다 (SQLite 연결이 스레드마다 따로다).
 """
@@ -12,7 +12,7 @@ from typing import Any
 from alaseo.core import pairing
 from alaseo.core.config import DestinationConfig
 from alaseo.core.errors import ItemNotFoundError
-from alaseo.core.models import Item
+from alaseo.core.models import Item, SearchResult
 from alaseo.core.pipeline import Alaseo
 
 
@@ -52,6 +52,10 @@ class AlaseoHub:
     def review_items(self) -> list[Item]:
         """inbox(판단 못 함)와 확인 필요 자료."""
         return self.alaseo.inbox()
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        """질문으로 찾는다. 제외된 자료는 빼고 돌려준다."""
+        return self.alaseo.search(query, k)
 
     # ---- 이 입력의 상태 값 ----
     def state_get(self, key: str, default: Any = None) -> Any:

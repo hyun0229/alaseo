@@ -48,7 +48,7 @@ PREFIX = "alaseo"  # 우리 버튼의 custom_id 앞머리
 CMD_PAIR, CMD_FIND, CMD_INBOX, CMD_HELP = "pair", "찾기", "inbox", "도움말"
 HELP = (
     "글을 보내면 알아서 정리합니다. 사진·PDF·음성 같은 첨부 파일은 원본을 저장해 두고 나중에 처리합니다.\n"
-    f"/{CMD_INBOX} 확인이 필요한 자료\n/{CMD_FIND} 찾기 (다음 단계)\n/{CMD_HELP} 이 안내\n"
+    f"/{CMD_INBOX} 확인이 필요한 자료\n/{CMD_FIND} 찾을 말: 찾기\n/{CMD_HELP} 이 안내\n"
     "(슬래시 명령이 아직 안 보이면 DM에 !inbox, !찾기, !도움말 로 써도 됩니다)\n\n"
     "비밀번호·API 키는 보내지 마세요. 보내면 저장하지 않고 막지만 디스코드 서버에는 남습니다."
 )
@@ -289,7 +289,7 @@ class DiscordBot:
         if name == CMD_INBOX:
             return await self.call(self.chat.inbox)
         if name == CMD_FIND:
-            return [ChatReply(self.chat.find(query))]
+            return [ChatReply(await self.call(self.chat.find, query))]
         return [ChatReply(HELP)]
 
     # ---- 슬래시 명령 ----
@@ -405,7 +405,7 @@ def build_client(bot: DiscordBot, settings: DiscordSettings, call: Callable[...,
     async def inbox(interaction: discord.Interaction) -> None:
         await bot.slash(interaction, CMD_INBOX)
 
-    @tree.command(name=CMD_FIND, description="찾기 (다음 단계에서 붙음)")
+    @tree.command(name=CMD_FIND, description="찾기")
     @app_commands.rename(query="검색어")
     @app_commands.describe(query="찾을 말")
     @scoped

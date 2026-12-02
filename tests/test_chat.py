@@ -103,7 +103,10 @@ def test_inbox_list_and_limit(alaseo: Alaseo, fake_llm):
     head, *items = core.inbox()
     assert head.text == "확인할 자료 3개 (처음 2개)" and head.choices is None
     assert len(items) == 2 and all(r.choices and r.item_id for r in items)
-    assert core.find("면접") == chat.FIND_LATER
+    assert core.find("") == chat.FIND_USAGE
+    assert core.find("면접") == chat.FIND_NONE
+    found = core.find("애매한 메모")
+    assert found.startswith("'애매한 메모' 찾은 것 3개") and "1. 확인 필요 · " in found
 
 
 def test_file_flow(alaseo: Alaseo):

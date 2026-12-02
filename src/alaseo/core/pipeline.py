@@ -13,6 +13,8 @@
 플러그인은 registry에서 이름으로 꺼낸다. 이 파일은 alaseo.plugins를 import하지 않는다.
 """
 
+import hashlib
+import json
 import shutil
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -38,11 +40,20 @@ from alaseo.core.models import (
     ImportRecord,
     Item,
     ItemContext,
+    SearchResult,
     Status,
     new_item_id,
 )
 from alaseo.core.registry import Registry
-from alaseo.spec import Classifier, Destination, ExcludeOption, Extractor, FileInput, PluginContext
+from alaseo.spec import (
+    Classifier,
+    Destination,
+    ExcludeOption,
+    Extractor,
+    FileInput,
+    PluginContext,
+    Retriever,
+)
 
 PREVIEW_CHARS = 40  # 막힌 자료의 가린 미리보기 길이
 
@@ -74,32 +85,44 @@ def make_context(config: AppConfig, registry: Registry) -> PluginContext:
     return PluginContext(config=config, load_plugin=registry.create)
 
 
-def pick_classifier(
-    config: AppConfig, registry: Registry, ctx: PluginContext, warnings: list[str]
-) -> Classifier:
-    """설정 순서대로 보면서 "설치돼 있고 지금 쓸 수 있는" 첫 분류기를 고른다.
+def pick_available(
+    slot: str,
+    chosen: list[str],
+    label: str,
+    registry: Registry,
+    ctx: PluginContext,
+    warnings: list[str],
+) -> Any:
+    """설정 순서대로 보면서 "설치돼 있고 지금 쓸 수 있는" 첫 플러그인을 고른다.
 
     예: classifier: [llm, noop] 인데 anthropic SDK가 없거나 키가 없으면 llm을 건너뛰고 noop을 쓴다.
-    건너뛴 이유는 warnings에 적어 사용자에게 보여 준다(조용히 바뀌면 왜 분류가 안 되는지 모르니까).
+    건너뛴 이유는 warnings에 적어 사용자에게 보여 준다(조용히 바뀌면 왜 안 되는지 모르니까).
     """
-    chosen = config.plugins.classifier
     skipped: list[str] = []
     for name in chosen:
-        if name not in registry.plugins["classifiers"]:
+        if name not in registry.plugins[slot]:
             skipped.append(f"'{name}' 설치 안 됨")
             continue
-        plugin = registry.create("classifiers", name)
+        plugin = registry.create(slot, name)
         check = getattr(plugin, "unavailable_reason", None)
         reason = check(ctx) if callable(check) else None
         if reason:
             skipped.append(f"'{name}' 못 씀: {reason}")
             continue
         if skipped:
-            warnings.append(f"분류기 '{name}'을(를) 대신 씁니다. ({'; '.join(skipped)})")
+            warnings.append(f"{label} '{name}'을(를) 대신 씁니다. ({'; '.join(skipped)})")
         return plugin
-    if not any(n in registry.plugins["classifiers"] for n in chosen):
-        registry.create_first("classifiers", chosen)  # 설치 안내 오류를 낸다
-    raise AlaseoError("쓸 수 있는 분류기가 없습니다: " + "; ".join(skipped))
+    if not any(n in registry.plugins[slot] for n in chosen):
+        registry.create_first(slot, chosen)  # 설치 안내 오류를 낸다
+    raise AlaseoError(f"쓸 수 있는 {label}가 없습니다: " + "; ".join(skipped))
+
+
+def pick_classifier(
+    config: AppConfig, registry: Registry, ctx: PluginContext, warnings: list[str]
+) -> Classifier:
+    return pick_available(
+        "classifiers", config.plugins.classifier, "분류기", registry, ctx, warnings
+    )
 
 
 def decision_record(decision: Decision, config: AppConfig) -> dict[str, Any]:
@@ -146,6 +169,7 @@ class Alaseo:
         # 사용자에게 보여 줄 경고 (분류기 대체, 판단 실패 ...). CLI가 출력한다.
         self.warnings: list[str] = []
         self._classifier: Classifier | None = None
+        self._retriever: Retriever | None = None
         self._filters: list | None = None
         self._defer_commit = False  # 가져오기 중에는 commit을 모아서 끝에 한 번만
         if not config.vault_path.exists():
@@ -730,5 +754,93 @@ class Alaseo:
     def get(self, item_id: str) -> Item:
         return self.db.get(item_id)
 
+    # ---- 검색 ----
+    @property
+    def retriever(self) -> Retriever:
+        if self._retriever is None:
+            self._retriever = pick_available(
+                "retrievers", self.config.plugins.retriever, "검색기",
+                self.registry, self.ctx, self.warnings,
+            )  # fmt: skip
+        return self._retriever
+
+    def sync_index(self) -> tuple[int, int]:
+        """DB와 검색 색인을 맞춘다. 바뀐 자료만 다시 넣는다. (넣은 수, 뺀 수)를 돌려준다.
+
+        자료마다 '지문'(색인에 들어가는 내용의 해시)을 index_state에 남겨 두고 지금 DB와 비교한다.
+        검색기의 fingerprint(토크나이저 등)도 지문에 섞여서, 그게 바뀌면 전부 다시 색인된다.
+        """
+        retriever = self.retriever
+        fingerprint = getattr(retriever, "fingerprint", None)
+        method = fingerprint(self.ctx) if callable(fingerprint) else retriever.name
+        current = {
+            item.id: (item, _index_sig(item, method))
+            for item in self.db.list_by_status(*SEARCHABLE)
+        }
+        indexed = self.db.index_signatures(retriever.name)
+        changed = [item for item_id, (item, sig) in current.items() if indexed.get(item_id) != sig]
+        removed = [item_id for item_id in indexed if item_id not in current]
+        if changed:
+            retriever.add(changed, self.ctx)
+        if removed:
+            retriever.remove(removed, self.ctx)
+        if changed or removed:
+            self.db.set_index_signatures(
+                retriever.name, {i.id: current[i.id][1] for i in changed}, removed
+            )
+        return len(changed), len(removed)
+
+    def rebuild_index(self) -> int:
+        """색인을 지우고 처음부터 다시 만든다. 넣은 수를 돌려준다."""
+        retriever = self.retriever
+        indexed = list(self.db.index_signatures(retriever.name))
+        if indexed:
+            retriever.remove(indexed, self.ctx)
+            self.db.set_index_signatures(retriever.name, {}, indexed)
+        return self.sync_index()[0]
+
+    def search(
+        self, query: str, k: int = 10, *, include_excluded: bool = False
+    ) -> list[SearchResult]:
+        """질문으로 자료를 찾는다. 검색 전에 색인을 맞춘다.
+
+        '제외'된 자료는 기본으로 빼고 보여 준다(include_excluded로 포함).
+        """
+        query = query.strip()
+        if not query:
+            return []
+        self.sync_index()
+        # 제외된 것을 걸러 낼 몫까지 넉넉히 받아 온다
+        hits = self.retriever.search(query, k if include_excluded else k * 2 + 10, self.ctx)
+        results: list[SearchResult] = []
+        for hit in hits:
+            if not self.db.exists(hit.item_id):
+                continue
+            item = self.db.get(hit.item_id)
+            if item.status == Status.EXCLUDED and not include_excluded:
+                continue
+            results.append(SearchResult(item=item, score=hit.score, rank=len(results) + 1))
+            if len(results) == k:
+                break
+        return results
+
     def history(self, item_id: str) -> list[Event]:
         return self.db.events(item_id=self.db.get(item_id).id)
+
+
+# 검색 색인에 넣는 자료. 막힌 것(글을 저장 안 함)과 추출 대기(아직 글이 없음)는 뺀다.
+SEARCHABLE = (
+    Status.ROUTED,
+    Status.ARCHIVED,
+    Status.SKIPPED_SHORT,
+    Status.INBOX,
+    Status.NEEDS_REVIEW,
+    Status.EXCLUDED,
+)
+
+
+def _index_sig(item: Item, method: str) -> str:
+    """색인에 들어가는 내용의 지문. 이 중 하나라도 바뀌면 다시 색인한다."""
+    payload = [method, item.status.value, item.text or item.raw_text, item.summary, item.tags,
+               item.destination, item.subkind]  # fmt: skip
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()

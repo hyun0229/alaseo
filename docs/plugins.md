@@ -4,7 +4,7 @@
 
 > 플러그인 API는 아직 **0.x(불안정)**다. 단계가 진행되면서 바뀔 수 있다.
 
-칸(slot)은 여섯 가지다: `inputs`, `extractors`, `filters`, `classifiers`, `providers`, `destinations`. 각 칸의 약속은 `alaseo.spec`에 있다. 상속할 필요 없이 같은 이름의 속성·메서드만 있으면 된다.
+칸(slot)은 일곱 가지다: `inputs`, `extractors`, `filters`, `classifiers`, `providers`, `destinations`, `retrievers`(검색기, [검색](search.md) 참고). 각 칸의 약속은 `alaseo.spec`에 있다. 상속할 필요 없이 같은 이름의 속성·메서드만 있으면 된다.
 
 입력은 두 모양이다. 파일을 한꺼번에 읽는 `FileInput.read(path, ctx)`(카카오톡)와, `alaseo serve`가 계속 돌리는 `Input.run(hub, ctx, stop)`(텔레그램). 계속 도는 입력은 core를 직접 만지지 않고 `hub`(던지기, 파일 저장, 직접 보내기, 확인 필요 목록, 자기 상태 값, 주인 연결)만 쓴다. 대화형 봇은 `alaseo.spec.ChatCore`(공통 대화 층)를 쓰면 주인 연결, 답 글, 고를 거리(`Choices`), 버튼 확인, 파일 저장, `/inbox`를 그대로 얻는다. 플러그인은 자기 플랫폼 모양(메시지, 버튼, 파일)으로 옮기기만 하면 된다(`plugins/telegram_input.py`, `plugins/discord_input.py` 참고). 플러그인 설정은 설정 파일 맨 위에 플러그인 이름으로 적고(`telegram:`), 플러그인이 `ctx.config.plugin_settings("telegram")`으로 꺼내 직접 검사한다.
 

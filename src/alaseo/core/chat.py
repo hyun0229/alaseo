@@ -32,11 +32,20 @@ ACTIONS = (ROUTE, MORE, LATER, CANCEL)
 UNKNOWN_BUTTON = "알 수 없는 버튼입니다."
 UNKNOWN_DEST = "설정에 없는 목적지입니다."
 NO_ITEMS = "확인할 자료가 없습니다."
-FIND_LATER = "검색은 다음 단계에서 붙습니다."
+FIND_USAGE = "찾을 말을 같이 보내세요. 예: /찾기 누리테크 면접"
+FIND_NONE = "찾지 못했습니다. 다른 낱말로 해 보세요."
 FILE_FAILED = "파일을 받지 못했습니다. 다시 보내 주세요."
 UNSUPPORTED = "아직 이 종류는 받지 못합니다. 글, 사진, 문서, 음성만 됩니다."
 ALREADY_PAIRED = "이미 연결돼 있습니다."
 PAIRED = "연결됐습니다. 이제 이 계정의 메시지만 받습니다."
+
+# 검색 결과에서 목적지가 없는 자료의 자리에 보일 이름
+STATUS_LABELS = {
+    Status.ARCHIVED: "미분류",
+    Status.SKIPPED_SHORT: "짧은 메모",
+    Status.INBOX: "inbox",
+    Status.NEEDS_REVIEW: "확인 필요",
+}
 
 
 def dest_key(name: str) -> str:
@@ -112,6 +121,7 @@ class ChatCore:
     help_text: str
     max_file_bytes: int
     max_inbox: int = 10
+    max_find: int = 5
     log: logging.Logger = field(init=False)
 
     def __post_init__(self) -> None:
@@ -197,7 +207,25 @@ class ChatCore:
         return [head, *(ChatReply(self.item_text(i), self.choices(i), i.id) for i in shown)]
 
     def find(self, query: str = "") -> str:
-        return FIND_LATER
+        """검색 결과를 한 덩어리 글로: 몇 번째 · 목적지 · 날짜 · 요약 (id 끝 4자리)."""
+        query = query.strip()
+        if not query:
+            return FIND_USAGE
+        try:
+            results = self.hub.search(query, self.max_find)
+        except AlaseoError as exc:
+            return f"검색하지 못했습니다: {str(exc)[:180]}"
+        if not results:
+            return FIND_NONE
+        lines = [f"'{one_line(query, 30)}' 찾은 것 {len(results)}개"]
+        for r in results:
+            item = r.item
+            where = item.destination or STATUS_LABELS.get(item.status, item.status.value)
+            summary = item.summary or one_line(item.text or item.raw_text)
+            lines.append(
+                f"{r.rank}. {where} · {item.created_at:%Y-%m-%d}\n   {one_line(summary)} ({item.id[-4:]})"
+            )
+        return "\n".join(lines)
 
     # ---- 버튼 ----
     def act(

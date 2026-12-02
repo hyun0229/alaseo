@@ -2,7 +2,7 @@
 
 주의: 플러그인 API는 아직 0.x(불안정)다. 단계가 진행되면서 바뀔 수 있다.
 
-플러그인 칸(slot)은 여섯 가지이고, 각각 entry point 그룹이 있다.
+플러그인 칸(slot)은 일곱 가지이고, 각각 entry point 그룹이 있다.
 
     칸           entry point 그룹       하는 일
     inputs       alaseo.inputs         자료가 들어오는 곳 (대화 내보내기 파일, 웹 업로드, 텔레그램, 디스코드 ...)
@@ -11,6 +11,7 @@
     classifiers  alaseo.classifiers    어느 목적지로 보낼지 판단한다
     providers    alaseo.providers      LLM 공급자 어댑터 (Anthropic, OpenAI 호환 ...)
     destinations alaseo.destinations   목적지로 실제로 보낸다 (vault 폴더, 구글드라이브 ...)
+    retrievers   alaseo.retrievers     자료를 색인하고 질문으로 찾는다 (BM25, 벡터 ...)
 
 Protocol은 "이런 속성과 메서드가 있으면 된다"는 뜻이다. 상속하지 않아도 된다.
 플러그인 클래스는 인자 없이 만들어질 수 있어야 하고, 필요한 것은 매번 ctx로 받는다.
@@ -32,11 +33,13 @@ from alaseo.core.models import (
     FilterHit,
     ImportRecord,
     Item,
+    SearchHit,
+    SearchResult,
     Status,
     Usage,
 )
 
-API_VERSION = "0.5"
+API_VERSION = "0.6"
 
 SLOTS: dict[str, str] = {
     "inputs": "alaseo.inputs",
@@ -45,6 +48,7 @@ SLOTS: dict[str, str] = {
     "classifiers": "alaseo.classifiers",
     "providers": "alaseo.providers",
     "destinations": "alaseo.destinations",
+    "retrievers": "alaseo.retrievers",
 }
 
 
@@ -67,6 +71,10 @@ class PluginContext:
 
     def has_secret(self, name: str) -> bool:
         return secrets.has_secret(name)
+
+    def index_path(self, name: str) -> Path:
+        """검색기 플러그인이 자기 색인 파일을 둘 곳 (DB 옆, 예: <vault>/.alaseo/index-bm25.db)."""
+        return self.config.db_path.parent / f"index-{name}.db"
 
     def provider(self) -> "ModelProvider":
         """설정(llm.provider)에서 고른 모델 공급자 플러그인."""
@@ -102,6 +110,10 @@ class Hub(Protocol):
 
     def review_items(self) -> list[Item]:
         """inbox와 확인 필요 자료."""
+        ...
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        """질문으로 자료를 찾는다 (설정의 검색기). 제외된 자료는 빼고 돌려준다."""
         ...
 
     def state_get(self, key: str, default: Any = None) -> Any: ...
@@ -232,6 +244,30 @@ class Destination(Protocol):
     def send(self, item: Item, destination: DestinationConfig, ctx: PluginContext) -> str: ...
 
 
+@runtime_checkable
+class Retriever(Protocol):
+    """자료를 색인하고 질문으로 찾는다 (BM25, 벡터 ...).
+
+    무엇을 색인할지는 core가 정한다. 검색 전에 core가 DB와 색인을 맞춘다:
+    새로 생기거나 바뀐 자료는 add로(이미 있으면 바꿔 넣는다), 없어진 자료는 remove로 넘긴다.
+    그래서 색인은 언제든 DB에서 다시 만들 수 있는 사본이다. 파일은 ctx.index_path(name)에 둔다.
+
+    search는 점수가 큰 것부터 최대 k개를 돌려준다. 자료를 거르는 일(제외된 것 빼기 등)은 core가 한다.
+
+    선택:
+    - `unavailable_reason(ctx) -> str | None` (패키지가 없으면 그 이유)
+    - `fingerprint(ctx) -> str`: 색인 방식을 나타내는 값(토크나이저 이름 등). 바뀌면 core가 전부 다시 색인한다.
+    """
+
+    name: str
+
+    def add(self, items: list[Item], ctx: PluginContext) -> None: ...
+
+    def remove(self, item_ids: list[str], ctx: PluginContext) -> None: ...
+
+    def search(self, query: str, k: int, ctx: PluginContext) -> list[SearchHit]: ...
+
+
 __all__ = [
     "API_VERSION",
     "SLOTS",
@@ -255,6 +291,9 @@ __all__ = [
     "Item",
     "ModelProvider",
     "PluginContext",
+    "Retriever",
+    "SearchHit",
+    "SearchResult",
     "Status",
     "Usage",
 ]

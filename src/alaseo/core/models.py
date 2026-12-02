@@ -161,3 +161,18 @@ class ImportRecord(BaseModel):
     text: str
     sender: str | None = Field(default=None, description="보낸 사람. 중복 확인 열쇠에만 쓴다")
     kind: str = Field(default="text", description="text, photo, video, emoticon, file ...")
+
+
+class SearchHit(BaseModel):
+    """검색기 플러그인이 돌려주는 것: 자료 id와 점수(클수록 잘 맞음)."""
+
+    item_id: str
+    score: float
+
+
+class SearchResult(BaseModel):
+    """core가 사용자에게 돌려주는 검색 결과: 자료 전체와 점수, 몇 번째인지."""
+
+    item: Item
+    score: float
+    rank: int

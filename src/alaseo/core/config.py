@@ -82,8 +82,11 @@ class PluginsConfig(BaseModel):
         default_factory=lambda: ["secrets"],
         description="LLM 호출·vault 저장 전에 모든 자료를 검사할 거르개들. 비우면 검사하지 않는다",
     )
+    retriever: list[str] = Field(
+        default_factory=lambda: ["bm25"], description="검색기 (예비 순서: 앞에서부터 쓸 수 있는 것)"
+    )
 
-    @field_validator("extractor", "classifier", "filter", mode="before")
+    @field_validator("extractor", "classifier", "filter", "retriever", mode="before")
     @classmethod
     def _one_or_many(cls, value: object) -> object:
         # "noop"처럼 하나만 써도 되고 [llm, noop]처럼 목록으로 써도 된다.
