@@ -43,12 +43,15 @@ INSTALL_HINT = "설치: uv sync --extra telegram  (또는 pip install 'alaseo[te
 NAME = "telegram"
 COMMANDS = [
     ("inbox", "확인이 필요한 자료 보기"),
+    ("ask", "물어보기: /ask 질문 (내 메모로 답함)"),
     ("find", "찾기: /find 찾을 말"),
     ("help", "쓰는 법"),
 ]
 HELP = (
     "글을 보내면 알아서 정리합니다. 사진·문서·음성은 원본을 저장해 두고 나중에 처리합니다.\n"
-    "/inbox 확인이 필요한 자료\n/find 찾을 말 (또는 /찾기 찾을 말): 찾기\n/help 이 안내\n\n"
+    "/ask 질문 (또는 /물어 질문): 내 메모를 찾아서 출처와 함께 답하기\n"
+    "/find 찾을 말 (또는 /찾기 찾을 말): 메모 목록 찾기\n"
+    "/inbox 확인이 필요한 자료\n/help 이 안내\n\n"
     "비밀번호·API 키는 보내지 마세요. 보내면 저장하지 않고 막지만 텔레그램 서버에는 남습니다."
 )
 
@@ -279,6 +282,8 @@ class TelegramBot:
                 self._reply(chat_id, reply)
         elif command in ("/find", "/찾기"):
             self._send(chat_id, self.chat.find(rest))
+        elif command in ("/ask", "/물어", "/질문"):
+            self._send(chat_id, self.chat.ask(rest))
         else:
             self._send(chat_id, "모르는 명령입니다. /help")
 

@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from alaseo.core import vault
+from alaseo.core import answer, vault
 from alaseo.core.config import ARCHIVE, EXCLUDE, AppConfig
 from alaseo.core.db import Database
 from alaseo.core.errors import AlaseoError
@@ -823,6 +823,50 @@ class Alaseo:
             if len(results) == k:
                 break
         return results
+
+    def ask(self, question: str, k: int = 5) -> answer.Answer:
+        """질문에 내 메모를 근거로 답한다 (RAG). 검색 상위 k개를 LLM에게 주고 출처를 달아 답하게 한다."""
+        question = question.strip()
+        if not question:
+            raise AlaseoError("질문이 비었습니다.")
+        if self.screen(question):
+            raise AlaseoError("질문에 비밀값으로 보이는 것이 있어 LLM에 보내지 않았습니다.")
+        results = self.search(question, k)
+        if not results:
+            return answer.Answer(
+                question=question,
+                text="관련 메모를 찾지 못했습니다. 다른 낱말로 물어보세요.",
+                enough=False,
+                sources=[],
+                candidates=[],
+            )
+        provider = self.ctx.provider()
+        reason = provider.unavailable_reason(self.ctx)
+        if reason:
+            raise AlaseoError(f"답을 쓸 모델을 쓸 수 없습니다: {reason}")
+        completion = provider.complete_json(
+            system=answer.SYSTEM,
+            user=answer.build_user_prompt(question, results, _now().date()),
+            schema=answer.SCHEMA,
+            ctx=self.ctx,
+        )
+        text, sources = answer.pick_sources(completion.data, results)
+        usage = completion.usage
+        return answer.Answer(
+            question=question,
+            text=text,
+            enough=bool(completion.data.get("enough", True)) and bool(sources),
+            sources=sources,
+            candidates=results,
+            model=completion.model,
+            usage=usage,
+            cost_usd=self.config.llm.estimate_cost(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_input_tokens,
+                usage.cache_creation_input_tokens,
+            ),
+        )
 
     def history(self, item_id: str) -> list[Event]:
         return self.db.events(item_id=self.db.get(item_id).id)

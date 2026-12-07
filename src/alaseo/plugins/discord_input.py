@@ -46,15 +46,19 @@ PREFIX = "alaseo"  # 우리 버튼의 custom_id 앞머리
 
 # 슬래시 명령. 디스코드는 대소문자가 없는 글자(한글 등)를 명령 이름에 허락한다.
 CMD_PAIR, CMD_FIND, CMD_INBOX, CMD_HELP = "pair", "찾기", "inbox", "도움말"
+CMD_ASK = "질문"
 HELP = (
     "글을 보내면 알아서 정리합니다. 사진·PDF·음성 같은 첨부 파일은 원본을 저장해 두고 나중에 처리합니다.\n"
-    f"/{CMD_INBOX} 확인이 필요한 자료\n/{CMD_FIND} 찾을 말: 찾기\n/{CMD_HELP} 이 안내\n"
-    "(슬래시 명령이 아직 안 보이면 DM에 !inbox, !찾기, !도움말 로 써도 됩니다)\n\n"
+    f"/{CMD_ASK} 질문: 내 메모를 찾아서 출처와 함께 답하기\n/{CMD_FIND} 찾을 말: 메모 목록 찾기\n"
+    f"/{CMD_INBOX} 확인이 필요한 자료\n/{CMD_HELP} 이 안내\n"
+    "(슬래시 명령이 아직 안 보이면 DM에 !질문, !찾기, !inbox, !도움말 로 써도 됩니다)\n\n"
     "비밀번호·API 키는 보내지 마세요. 보내면 저장하지 않고 막지만 디스코드 서버에는 남습니다."
 )
 _TEXT_COMMANDS = {
     "!inbox": CMD_INBOX,
     "!찾기": CMD_FIND,
+    "!질문": CMD_ASK,
+    "!ask": CMD_ASK,
     "!find": CMD_FIND,
     "!도움말": CMD_HELP,
     "!help": CMD_HELP,
@@ -290,6 +294,8 @@ class DiscordBot:
             return await self.call(self.chat.inbox)
         if name == CMD_FIND:
             return [ChatReply(await self.call(self.chat.find, query))]
+        if name == CMD_ASK:
+            return [ChatReply(await self.call(self.chat.ask, query))]
         return [ChatReply(HELP)]
 
     # ---- 슬래시 명령 ----
@@ -317,7 +323,7 @@ class DiscordBot:
             await self._ignore(interaction)
 
     async def slash(self, interaction: Any, name: str, query: str = "") -> None:
-        """/inbox, /찾기, /도움말."""
+        """/inbox, /찾기, /질문, /도움말."""
         if not await self._begin(interaction):
             return
         if not await self.call(self.chat.accept, interaction.user.id, f"/{name}"):
@@ -411,6 +417,13 @@ def build_client(bot: DiscordBot, settings: DiscordSettings, call: Callable[...,
     @scoped
     async def find(interaction: discord.Interaction, query: str = "") -> None:
         await bot.slash(interaction, CMD_FIND, query)
+
+    @tree.command(name=CMD_ASK, description="내 메모로 답하기 (출처 포함)")
+    @app_commands.rename(query="질문")
+    @app_commands.describe(query="물어볼 것")
+    @scoped
+    async def ask(interaction: discord.Interaction, query: str = "") -> None:
+        await bot.slash(interaction, CMD_ASK, query)
 
     @tree.command(name=CMD_HELP, description="쓰는 법")
     @scoped

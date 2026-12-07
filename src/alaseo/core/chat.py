@@ -34,6 +34,7 @@ UNKNOWN_DEST = "설정에 없는 목적지입니다."
 NO_ITEMS = "확인할 자료가 없습니다."
 FIND_USAGE = "찾을 말을 같이 보내세요. 예: /찾기 누리테크 면접"
 FIND_NONE = "찾지 못했습니다. 다른 낱말로 해 보세요."
+ASK_USAGE = "질문을 같이 보내세요. 예: /ask 면접에서 뭐 물어봤었지?"
 FILE_FAILED = "파일을 받지 못했습니다. 다시 보내 주세요."
 UNSUPPORTED = "아직 이 종류는 받지 못합니다. 글, 사진, 문서, 음성만 됩니다."
 ALREADY_PAIRED = "이미 연결돼 있습니다."
@@ -224,6 +225,27 @@ class ChatCore:
             summary = item.summary or one_line(item.text or item.raw_text)
             lines.append(
                 f"{r.rank}. {where} · {item.created_at:%Y-%m-%d}\n   {one_line(summary)} ({item.id[-4:]})"
+            )
+        return "\n".join(lines)
+
+    def ask(self, question: str = "") -> str:
+        """내 메모로 답하기: 답 + 출처 목록 (번호는 답 안의 [n]과 같다)."""
+        question = question.strip()
+        if not question:
+            return ASK_USAGE
+        try:
+            result = self.hub.ask(question)
+        except AlaseoError as exc:
+            return f"답하지 못했습니다: {str(exc)[:180]}"
+        if not result.sources:
+            return result.text
+        lines = [result.text, "", "출처"]
+        for r in result.sources:
+            item = r.item
+            where = item.destination or STATUS_LABELS.get(item.status, item.status.value)
+            summary = item.summary or one_line(item.text or item.raw_text)
+            lines.append(
+                f"[{r.rank}] {where} · {item.created_at:%Y-%m-%d} · {one_line(summary, 40)} ({item.id[-4:]})"
             )
         return "\n".join(lines)
 

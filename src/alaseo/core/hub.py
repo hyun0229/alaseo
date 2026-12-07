@@ -10,6 +10,7 @@
 from typing import Any
 
 from alaseo.core import pairing
+from alaseo.core.answer import Answer
 from alaseo.core.config import DestinationConfig
 from alaseo.core.errors import ItemNotFoundError
 from alaseo.core.models import Item, SearchResult
@@ -56,6 +57,10 @@ class AlaseoHub:
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
         """질문으로 찾는다. 제외된 자료는 빼고 돌려준다."""
         return self.alaseo.search(query, k)
+
+    def ask(self, question: str) -> Answer:
+        """내 메모를 근거로 답한다 (검색 + LLM, 출처 포함)."""
+        return self.alaseo.ask(question)
 
     # ---- 이 입력의 상태 값 ----
     def state_get(self, key: str, default: Any = None) -> Any:

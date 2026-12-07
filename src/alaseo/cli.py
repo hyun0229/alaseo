@@ -420,6 +420,32 @@ def search(
 
 
 @app.command()
+def ask(
+    question: Annotated[str, typer.Argument(help='질문 (예: "면접에서 뭐 물어봤었지?")')],
+    k: Annotated[int, typer.Option("-k", "--top", min=1, max=20, help="LLM에게 줄 메모 수")] = 5,
+) -> None:
+    """내 메모를 근거로 답한다 (RAG): 검색 상위 k개를 LLM에게 주고 출처를 달아 답하게 한다."""
+    with _app() as alaseo:
+        result = alaseo.ask(question, k)
+    typer.echo(result.text)
+    if result.sources:
+        typer.echo("\n출처")
+        for r in result.sources:
+            item = r.item
+            where = item.destination or STATUS_LABELS.get(item.status, item.status.value)
+            summary = item.summary or _one_line(item)
+            typer.echo(f"  [{r.rank}] {item.id}  {item.created_at:%Y-%m-%d}  [{where}]  {summary}")
+    if result.usage:
+        u = result.usage
+        cost = f", 추정 ${result.cost_usd:.5f}" if result.cost_usd is not None else ""
+        typer.secho(
+            f"\n메모 {len(result.candidates)}개 참고 · {result.model} · "
+            f"토큰 {u.input_tokens}+{u.output_tokens} (캐시 읽기 {u.cache_read_input_tokens}){cost}",
+            dim=True,
+        )
+
+
+@app.command()
 def index(
     rebuild: Annotated[
         bool, typer.Option("--rebuild", help="색인을 지우고 처음부터 다시 만든다")

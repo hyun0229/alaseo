@@ -432,7 +432,7 @@ def test_korean_command_names_and_sync_only_when_changed(alaseo: Alaseo, monkeyp
         client = build_client(bot, bot.settings, direct)
         tree = client.alaseo_tree
         names = sorted(c.name for c in tree.get_commands())
-        assert names == sorted(["pair", "inbox", "찾기", "도움말"])
+        assert names == sorted(["pair", "inbox", "찾기", "질문", "도움말"])
         shape = tree.get_command("찾기").to_dict(tree)
         assert shape["contexts"] == [0, 1] and shape["options"][0]["name"] == "검색어"
         synced: list[int] = []
