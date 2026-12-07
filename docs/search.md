@@ -64,6 +64,31 @@ bm25:
 
 BM25는 **같은 낱말**이 있어야 찾는다. "면접"으로 찾으면 "면접 복기"는 나오지만, "인터뷰 때 받은 질문 정리"는 "면접"이라는 말이 없어서 안 나온다. 뜻이 비슷한 것까지 찾으려면 벡터 검색(임베딩)이 필요하다. 다음 순서는 벡터 검색 → 하이브리드(BM25 + 벡터) → 재순위이고, 평가 질문 세트로 단계마다 얼마나 나아지는지 잰다.
 
+## 검색 품질 재기 (eval search)
+
+"이 질문이면 이 자료가 나와야 한다"는 질문 세트를 만들어 두고, 검색기를 바꿀 때마다 같은 세트로 잰다. 정답은 내 자료의 id라서 데이터셋은 저장소 밖(예: `~/.config/alaseo/evals/`)에 둔다.
+
+```yaml
+questions:
+  - id: q01
+    query: "그 면접에서 받은 질문 적어둔 거"
+    type: paraphrase            # keyword, paraphrase, short
+    relevant: [20260101-120000-a1b2, 20260102-093000-c3d4]
+    note: "면접 복기 메모 두 개"
+```
+
+```bash
+uv run alaseo eval search ~/.config/alaseo/evals/search.yaml
+```
+
+| 지표 | 뜻 |
+|---|---|
+| Recall@k | 정답 중 상위 k개 안에 들어온 비율 |
+| MRR | 첫 정답 순위의 역수 평균. 1등이면 1, 2등이면 0.5. 봇처럼 맨 위 몇 개만 볼 때 체감과 가깝다 |
+| nDCG@10 | 정답이 위에 있을수록 점수를 더 주는 순위 품질. 1이면 정답이 전부 맨 위 |
+
+질문 종류별로도 나눠 보여 준다. keyword는 BM25가 잘하고, paraphrase(같은 뜻 다른 말)는 벡터 검색이 필요한 곳이다. 결과 JSON은 데이터셋 옆 `results/`에 남는다.
+
 ## 검색기 플러그인
 
 검색기는 `alaseo.retrievers` 칸의 플러그인이다(설정 `plugins.retriever`). `add`, `remove`, `search` 세 메서드만 있으면 된다. 무엇을 색인할지는 core가 정하고, 검색기는 받은 것을 넣고 찾기만 한다. 규격은 [`src/alaseo/spec/__init__.py`](../src/alaseo/spec/__init__.py)의 `Retriever`.

@@ -171,6 +171,9 @@ class Database:
         ).fetchall()
         return [_from_row(r) for r in rows]
 
+    def item_ids(self) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT id FROM items")}
+
     def exists(self, item_id: str) -> bool:
         """정확한 id가 있는지만 본다 (텔레그램 버튼처럼 밖에서 온 id를 확인할 때)."""
         row = self.conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone()

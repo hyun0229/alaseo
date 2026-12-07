@@ -105,3 +105,44 @@ def test_cli_search_and_index(cli):
     assert "찾지 못했습니다" in cli("search", "블록체인").output
     assert "색인 맞춤: 0개 넣음" in cli("index").output
     assert "다시 만들었습니다: 1개" in cli("index", "--rebuild").output
+
+
+# ---- 검색 평가 (eval search) ----
+def test_score_recall_mrr_ndcg():
+    from alaseo.core.search_eval import score
+
+    s = score(["x", "a", "y", "b"], ["a", "b"], ks=(1, 3, 10))
+    assert s["recall"] == {1: 0.0, 3: 0.5, 10: 1.0}
+    assert s["reciprocal_rank"] == 0.5 and s["first_rank"] == 2
+    assert 0 < s["ndcg"] < 1
+    perfect = score(["a", "b", "x"], ["a", "b"], ks=(1, 3, 10))
+    assert perfect["ndcg"] == pytest.approx(1.0) and perfect["reciprocal_rank"] == 1.0
+    missed = score(["x", "y"], ["a"], ks=(1, 3, 10))
+    assert missed["reciprocal_rank"] == 0.0 and missed["first_rank"] is None
+
+
+def test_cli_eval_search(cli, tmp_path):
+    import json
+
+    cli("init")
+    hit = cli("throw", "누리테크 1차 면접 질문 정리").output.split()[0]
+    cli("throw", "재귀 함수는 팩토리얼로 먼저 보여 주기")
+    dataset = tmp_path / "evals" / "search.yaml"
+    dataset.parent.mkdir()
+    dataset.write_text(
+        "questions:\n"
+        f"  - {{id: q1, query: 누리테크 면접, type: keyword, relevant: [{hit}]}}\n"
+        f"  - {{id: q2, query: 인터뷰 받은 거, type: paraphrase, relevant: [{hit}]}}\n",
+        encoding="utf-8",
+    )
+    result = cli("eval", "search", str(dataset))
+    assert result.exit_code == 0, result.output
+    assert "q1 [keyword] 1/1 · 첫 정답 1등" in result.output
+    assert "q2 [paraphrase] 0/1 · 10위 안에 없음" in result.output  # 겹치는 낱말이 없으면 못 찾는다
+    report = json.loads(next((dataset.parent / "results").glob("search-*.json")).read_text())
+    assert report["summary"]["by_type"]["keyword"]["mrr"] == 1.0
+    assert report["summary"]["by_type"]["paraphrase"]["mrr"] == 0.0
+
+    dataset.write_text("questions:\n  - {id: q1, query: x, relevant: [없는id]}\n", encoding="utf-8")
+    bad = cli("eval", "search", str(dataset))
+    assert bad.exit_code == 1 and "정답 id가 DB에 없습니다" in bad.output

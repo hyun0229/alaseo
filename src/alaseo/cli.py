@@ -19,7 +19,7 @@ from typing import Annotated
 
 import typer
 
-from alaseo.core import evaluate, importer, pairing
+from alaseo.core import evaluate, importer, pairing, search_eval
 from alaseo.core.config import load_config, resolve_config_path, write_initial_config
 from alaseo.core.errors import AlaseoError
 from alaseo.core.hub import AlaseoHub
@@ -680,6 +680,61 @@ def eval_classify(
         "prompt_version": getattr(classifier, "prompt_version", None),
         "min_confidence": config.routing.min_confidence,
         "metrics": metrics,
+        "results": [r.model_dump() for r in results],
+    }
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    typer.echo(f"보고서: {path}")
+
+
+@eval_app.command("search")
+def eval_search(
+    dataset: Annotated[Path, typer.Argument(help="질문과 정답 자료 id를 적은 YAML")],
+    out: Annotated[
+        Path | None, typer.Option(help="JSON 보고서 경로 (기본: 데이터셋 옆 results/)")
+    ] = None,
+) -> None:
+    """검색기를 질문 세트에 돌려 Recall@k, MRR, nDCG를 보여 준다. 질문 종류별로도 나눈다."""
+    ks = search_eval.KS
+    with _app() as alaseo:
+        data = search_eval.load_search_dataset(dataset, alaseo.db.item_ids())
+        alaseo.sync_index()
+        retriever = alaseo.retriever
+        fingerprint = getattr(retriever, "fingerprint", None)
+        method = fingerprint(alaseo.ctx) if callable(fingerprint) else retriever.name
+        typer.echo(f"질문 {len(data.questions)}개를 검색기 '{retriever.name}'로 찾습니다.")
+
+        def show(r: search_eval.SearchCaseResult) -> None:
+            found = sum(1 for i in r.retrieved if i in set(r.relevant))
+            first = f"첫 정답 {r.first_rank}등" if r.first_rank else "10위 안에 없음"
+            line = f"  {r.id} [{r.type}] {found}/{len(r.relevant)} · {first}  {r.query}"
+            color = (
+                typer.colors.GREEN if r.first_rank == 1 else
+                None if r.first_rank else typer.colors.RED
+            )  # fmt: skip
+            typer.secho(line, fg=color)
+
+        def search(query: str, k: int) -> list[str]:
+            return [r.item.id for r in alaseo.search(query, k)]
+
+        results = search_eval.run_search_eval(data, search, ks, on_result=show)
+    summary = search_eval.summarize(results, ks)
+
+    head = "".join(f"{f'R@{k}':>7}" for k in ks) + f"{'MRR':>7}{'nDCG':>7}"
+    typer.echo(f"\n{'':<12}{'개수':>4}{head}")
+    rows = [("전체", summary["all"]), *summary["by_type"].items()]
+    for name, m in rows:
+        cells = "".join(f"{m['recall'][k]:>7.2f}" for k in ks)
+        typer.echo(f"{_pad(name, 12)}{m['count']:>5}{cells}{m['mrr']:>7.2f}{m['ndcg']:>7.2f}")
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = out or dataset.parent / "results" / f"{dataset.stem}-{stamp}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "dataset": str(dataset),
+        "ran_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "retriever": retriever.name,
+        "method": method,
+        "summary": summary,
         "results": [r.model_dump() for r in results],
     }
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
